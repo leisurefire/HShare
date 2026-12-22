@@ -25,6 +25,7 @@ import (
 
 	"honshare/internal/coap"
 	"honshare/internal/dfile"
+	"honshare/internal/outgoing"
 	"honshare/internal/proto"
 	"honshare/internal/winrt"
 )
@@ -1360,36 +1361,42 @@ func textOf(m proto.MetaFrame) string {
 
 // ---------------------------------------------------------------- sending
 
-// SendFiles sends files (and derives per-file metadata) to a discovered peer.
+// SendFiles accepts files and directories, one ZIP per directory.
 func (n *Node) SendFiles(target string, paths []string) (string, error) {
-	d, err := n.Resolve(target)
+	device, err := n.Resolve(target)
 	if err != nil {
 		return "", err
+	}
+	files, cleanup, err := outgoing.Prepare(paths)
+	if err != nil {
+		return "", err
+	}
+	defer cleanup()
+	return n.SendPrepared(device.TableKey(), files)
+}
+
+// SendPrepared rechecks the peer after compression and uses the final sizes.
+func (n *Node) SendPrepared(target string, files []outgoing.File) (string, error) {
+	d, ok := n.table.Get(target)
+	if !ok || d.TableKey() != target {
+		return "", errors.New("设备已离线，请重新选择")
 	}
 	var metas []proto.FileMeta
 	taskID := fmt.Sprintf("s%d", n.nextID.Add(1))
 	var total int64
 	taskSummary := proto.SummaryFromID(n.info.Summary + "|" + taskID)[:16]
-	for _, p := range paths {
-		st, err := os.Stat(p)
-		if err != nil {
-			return "", fmt.Errorf("stat %q: %w", p, err)
-		}
-		if st.IsDir() {
-			return "", fmt.Errorf("%q is a directory; pass files (or zip it first)", p)
-		}
-		abs, _ := filepath.Abs(p)
+	for _, f := range files {
 		metas = append(metas, proto.FileMeta{
 			TaskID:   taskID,
 			Summary:  taskSummary,
-			FileName: filepath.Base(p),
-			FileType: fileType(p),
-			Size:     st.Size(),
-			ModTime:  st.ModTime().UnixMilli(),
-			FileNum:  len(paths),
-			Paths:    []string{abs},
+			FileName: f.Name(),
+			FileType: fileType(f.Path),
+			Size:     f.Size(),
+			ModTime:  f.ModTime().UnixMilli(),
+			FileNum:  len(files),
+			Paths:    []string{f.Path},
 		})
-		total += st.Size()
+		total += f.Size()
 	}
 	return n.sendFileList(target, d, taskID, metas, total)
 }

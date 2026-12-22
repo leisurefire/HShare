@@ -1,8 +1,10 @@
 package node
 
 import (
+	"archive/zip"
 	"bytes"
 	"crypto/rand"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -102,6 +104,33 @@ func TestSendReceiveFiles(t *testing.T) {
 		if !bytes.Equal(got, data) {
 			t.Fatalf("content mismatch for %s", name)
 		}
+	}
+}
+
+func TestSendReceiveDirectory(t *testing.T) {
+	a, b := startPair(t, true)
+	dir := filepath.Join(t.TempDir(), "资料")
+	if err := os.MkdirAll(filepath.Join(dir, "一"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, "一", "说明.txt")
+	if err := os.WriteFile(file, []byte("hello"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.SendFiles(b.Info().Summary, []string{dir, file}); err != nil {
+		t.Fatal(err)
+	}
+	out := b.Config().ReceiveDir
+	z, err := zip.OpenReader(filepath.Join(out, "资料.zip"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer z.Close()
+	if data, err := fs.ReadFile(&z.Reader, "资料/一/说明.txt"); err != nil || string(data) != "hello" {
+		t.Fatal("bad archive", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(out, "说明.txt")); err != nil || string(data) != "hello" {
+		t.Fatal("missing loose file", err)
 	}
 }
 

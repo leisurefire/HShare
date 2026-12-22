@@ -26,11 +26,12 @@
  function keys(e:KeyboardEvent){
   if(panel||request||model?.Message)return
   if(sending||busy||e.repeat)return
-  if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='o'){e.preventDefault();writing=false;act('Choose')}
+  if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='o'){e.preventDefault();writing=false;act(e.shiftKey?'ChooseFolder':'Choose')}
   if((e.ctrlKey||e.metaKey)&&e.key==='Enter'){e.preventDefault();if(writing?text.trim():files.length)send()}
  }
  let files=$derived(model?.Files??[]), peers=$derived(model?.Peers??[]), tasks=$derived((model?.Tasks??[]).slice().reverse())
  let active=$derived(peers.find(p=>p.Key===target)), request=$derived(model?.Requests?.[0])
+ let folders=$derived(files.filter(f=>f.Directory).length)
  let total=$derived(files.reduce((n,f)=>n+f.Size,0))
  const states:Record<string,string>={done:'已完成',running:'传输中',accepted:'已接受',pending:'等待确认',rejected:'已拒绝',error:'失败',canceled:'已取消'}
  function fail(e:unknown){problem=errorMessage(e)}
@@ -120,19 +121,25 @@
    {#if writing}
     <textarea aria-label="要发送的文字" placeholder="输入或粘贴文字…" bind:value={text} maxlength="16000" disabled={sending}></textarea>
    {:else if !files.length}
-    <button class="drop" title="Ctrl+O" onclick={()=>act('Choose')} disabled={sending}>
+    <div class="drop">
+     <button class="drop-area" aria-label="点击选择文件" tabindex="-1" onclick={()=>act('Choose')} disabled={sending}></button>
      <Files/>
-     <strong>拖放文件到这里</strong>
-     <span class="control"><Icon k="add" w={17}/>选择文件</span>
-    </button>
+     <strong>拖放文件或文件夹到这里</strong>
+     <div class="pickers">
+      <button class="primary" title="Ctrl+O" onclick={()=>act('Choose')} disabled={sending}><Icon k="add" w={17}/>选择文件</button>
+      <button title="Ctrl+Shift+O" onclick={()=>act('ChooseFolder')} disabled={sending}><Icon k="folder" w={17}/>选择文件夹</button>
+     </div>
+     <small>发送时，每个文件夹会自动打包为一个 ZIP</small>
+    </div>
    {:else}
-    <div class="filebar"><b>{files.length} 个文件</b><small>{size(total)}</small>
-     <button class="flat" disabled={sending} onclick={()=>act('Choose')}><Icon k="add" w={16}/>添加</button>
+    <div class="filebar"><b>{files.length} 项</b><small>{folders?folders+' 个文件夹':size(total)}</small>
+     <button class="flat" disabled={sending} onclick={()=>act('Choose')}><Icon k="add" w={16}/>文件</button>
+     <button class="flat" disabled={sending} onclick={()=>act('ChooseFolder')}><Icon k="folder" w={16}/>文件夹</button>
      <button class="flat" disabled={sending} onclick={()=>act('ClearFiles')}>清空</button>
     </div>
     <div class="list">
      {#each files as f (f.ID)}
-      <div class="row"><Icon k="file" w={20}/><span class="detail"><b title={f.Name}>{f.Name}</b></span><small>{size(f.Size)}</small>
+      <div class="row"><Icon k={f.Directory?'folder':'file'} w={20}/><span class="detail"><b title={f.Name}>{f.Name}</b></span><small>{f.Directory?'发送为 ZIP':size(f.Size)}</small>
        <button class="flat square" aria-label={'移除 '+f.Name} title="移除" disabled={sending} onclick={()=>act('Remove',f.ID)}><Icon k="x" w={16}/></button>
       </div>
      {/each}
@@ -144,7 +151,7 @@
    {#if active?.Uncertain&&!sending}<small>请确认手机已开启分享</small>{/if}
    {#if active?.bleAddr&&mode==='winrt-compact'&&!model?.Invisible&&!model?.LAN&&!sending}<small>发送时临时切换广播</small>{/if}
    {#if writing}<small>{text.length} / 16000</small>{/if}
-   <button class="primary" title="Ctrl+Enter" disabled={!active||active.Waiting||busy||sending||(writing?!text.trim():!files.length)} onclick={send}><Icon k="send" w={16}/>{sending?'发送中…':'发送'}</button>
+   <button class="primary" title="Ctrl+Enter" disabled={!active||active.Waiting||busy||sending||(writing?!text.trim():!files.length)} onclick={send}><Icon k="send" w={16}/>{model?.Packing?'打包中…':sending?'发送中…':'发送'}</button>
   </div>
   </div>
   <div class="history-title"><h2>传输记录 {#if tasks.length}<small>{tasks.length}</small>{/if}</h2>

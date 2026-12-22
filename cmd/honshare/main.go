@@ -6,7 +6,7 @@
 //
 //	honshare serve  [flags]                run a peer: discover, receive, and serve web UI/API
 //	honshare discover [flags]              list discovered peers for a few seconds
-//	honshare send   [flags] <device> <files...>
+//	honshare send   [flags] <device> <files-or-directories...>
 //	honshare sendtext [flags] <device> <text>
 //	honshare receive [flags]               receive into a directory, auto-accept optional
 package main
@@ -16,7 +16,6 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"os"
@@ -332,7 +331,7 @@ func runSend(args []string) int {
 	text := fs.String("text", "", "send text instead of files")
 	_ = fs.Parse(args)
 	if fs.NArg() < 1 {
-		fmt.Fprintln(os.Stderr, "usage: honshare send [flags] <device-name-or-summary> <files...>")
+		fmt.Fprintln(os.Stderr, "usage: honshare send [flags] <device-name-or-summary> <files-or-directories...>")
 		return 2
 	}
 	target := fs.Arg(0)
@@ -545,7 +544,7 @@ func (ws *webServer) handler() http.Handler {
 		}
 		device := r.FormValue("device")
 		fhs := r.MultipartForm.File["files"]
-		if device == "" || len(fhs) == 0 {
+		if device == "" || (len(fhs) == 0 && r.FormValue("entries") == "") {
 			http.Error(w, "device and files required", 400)
 			return
 		}
@@ -555,28 +554,10 @@ func (ws *webServer) handler() http.Handler {
 			return
 		}
 		defer os.RemoveAll(stage)
-		var paths []string
-		for _, fh := range fhs {
-			f, err := fh.Open()
-			if err != nil {
-				http.Error(w, err.Error(), 500)
-				return
-			}
-			dstPath := filepath.Join(stage, filepath.Base(fh.Filename))
-			dst, err := os.Create(dstPath)
-			if err != nil {
-				f.Close()
-				http.Error(w, err.Error(), 500)
-				return
-			}
-			_, cerr := io.Copy(dst, f)
-			dst.Close()
-			f.Close()
-			if cerr != nil {
-				http.Error(w, cerr.Error(), 500)
-				return
-			}
-			paths = append(paths, dstPath)
+		paths, err := stageUpload(stage, fhs, r.FormValue("entries"))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
 		}
 		id, err := ws.n.SendFiles(device, paths)
 		if err != nil {
@@ -729,7 +710,7 @@ func usage() {
 Usage:
   honshare serve    [flags]                 run peer + web UI (http://127.0.0.1:8640)
   honshare discover [flags]                 discover devices on the LAN
-  honshare send     [flags] <device> <files...>
+  honshare send     [flags] <device> <files-or-directories...>
   honshare sendtext [flags] <device> <text...>
   honshare receive  [flags]                 receive files automatically
 

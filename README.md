@@ -1,4 +1,8 @@
-# HonShare — Standalone Windows HONOR Share & Huawei Share Implementation
+# HShare — Windows desktop and HonShare CLI
+
+Build the Windows desktop app with [the required tools](docs/HuaweiShare-NOTICE.txt) and `./scripts/build-desktop.ps1`. In the [desktop app](docs/DESKTOP.md), select folders with Ctrl+Shift+O or drop them alongside files. Each folder is sent as a ZIP, including its top-level directory and empty subdirectories. The receiver saves the ZIP as a regular file.
+
+The CLI and local Web UI also accept folders. Browser folder pickers only provide files, so use the desktop app to include empty folders. ZIP creation uses temporary disk space on the sender. Local directories containing symlinks, junctions or special files are rejected.
 
 The [HShare desktop](docs/DESKTOP.md) includes a modified GPL-3.0-only Huawei Share LAN module from NekoDrop in `native/lan`, loaded in-process. See [source and build notes](docs/HuaweiShare-NOTICE.txt).
 
@@ -78,8 +82,8 @@ Open `http://127.0.0.1:8640` in a browser to see nearby devices, send files/text
 # Discover nearby BLE + CoAP + LAN devices
 .\honshare.exe discover
 
-# Send one or more files to a discovered device (by name, summary, or IP)
-.\honshare.exe send "Mate 60 Pro" .\photo.jpg .\doc.pdf
+# Send a file and a folder (received as photo.jpg and Reports.zip)
+.\honshare.exe send "Mate 60 Pro" .\photo.jpg .\Reports
 
 # Send a text snippet (delivered as 1.txt on HarmonyOS/HONOR Share)
 .\honshare.exe sendtext "Mate 60 Pro" "Hello from HonShare!"

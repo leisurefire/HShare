@@ -68,9 +68,11 @@ const indexHTML = `<!doctype html>
     <section>
       <h2>发送</h2>
       <div id="drop" class="drop" onclick="document.getElementById('fileInput').click()">
-        拖拽文件到这里，或点击选择要发送的文件<br><small>发送前请先在左侧选择目标设备</small>
+        拖放文件或文件夹，或点击选择文件<br><small>每个文件夹会自动打包为一个 ZIP</small>
       </div>
       <input id="fileInput" type="file" multiple style="display:none">
+      <input id="folderInput" type="file" webkitdirectory multiple style="display:none">
+      <button class="ghost" onclick="document.getElementById('folderInput').click()">选择文件夹</button>
       <div id="fileList" class="files"></div>
       <div class="row">
         <button id="sendBtn" onclick="sendFiles()" disabled>发送文件</button>
@@ -95,12 +97,51 @@ function log(m){const el=$('log');el.textContent='['+new Date().toLocaleTimeStri
 async function loadInfo(){info=await j('/api/info');$('me').textContent=info.info.nickname;const ble=info.ble&&info.ble.enabled?' · BLE['+(info.ble.backend_used||info.ble.backend||'winrt')+'/'+(info.ble.stack||'dual')+']('+info.ble.ble_summary+')':'';$('meSub').textContent=''+info.info.summary.slice(0,12)+'…'+ble+' · 保存到 '+info.config.receiveDir;}
 async function refresh(){const ds=await j('/api/devices');const el=$('devices');$('devCount').textContent=ds.length+' 台';el.innerHTML=ds.length?'':'<div style="color:var(--mut)">未发现设备，正在 BLE/LAN 扫描…</div>';for(const d of ds){const div=document.createElement('div');div.className='dev'+(selected===d.summary?' sel':'');const sub=d.bleAddr?('BLE '+esc(d.bleAddr)+(d.rssi?' · '+d.rssi+'dBm':'')+(d.isHuawei?' · Huawei':'')):(esc(d.ip||'')+':'+d.port+' · '+esc(d.summary.slice(0,12))+'…');div.innerHTML='<div class="ic">'+(d.deviceType===3?'💻':d.deviceType===5?'📱':'📱')+'</div><div><div class="nm">'+esc(d.nickname)+'</div><div class="sub">'+sub+'</div></div>';div.onclick=()=>{selected=d.summary;refresh();updSend();};el.appendChild(div);}}
 function updSend(){$('sendBtn').disabled=!(selected&&files.length);}
-$('fileInput').onchange=e=>{files=[...e.target.files];showFiles();updSend();};
-function showFiles(){$('fileList').innerHTML=files.map(f=>'• '+esc(f.name)+' <span style="color:var(--mut)">('+fmt(f.size)+')</span>').join('<br>');}
+function selectFiles(items){
+  files=items;
+  const groups=new Map();
+  for(const {path,file} of files){
+    const name=path.split('/')[0]+(path.includes('/')?'.zip':'');
+    groups.set(name,(groups.get(name)||0)+(file?.size||0));
+  }
+  $('fileList').innerHTML=[...groups].map(([name,size])=>'• '+esc(name)+' <span style="color:var(--mut)">('+fmt(size)+' 原始大小)</span>').join('<br>');
+  updSend();
+}
+$('fileInput').onchange=$('folderInput').onchange=e=>{
+  selectFiles([...e.target.files].map(file=>({path:file.webkitRelativePath||file.name,file})));
+  e.target.value='';
+};
+async function collect(entry,items){
+  const path=entry.fullPath.slice(1);
+  if(entry.isFile){
+    items.push({path,file:await new Promise((ok,fail)=>entry.file(ok,fail))});
+    return;
+  }
+  items.push({path:path+'/'});
+  const reader=entry.createReader();
+  for(;;){
+    const batch=await new Promise((ok,fail)=>reader.readEntries(ok,fail));
+    if(!batch.length)return;
+    for(const child of batch)await collect(child,items);
+  }
+}
 const drop=$('drop');drop.ondragover=e=>{e.preventDefault();drop.classList.add('over');};drop.ondragleave=()=>drop.classList.remove('over');
-drop.ondrop=e=>{e.preventDefault();drop.classList.remove('over');files=[...e.dataTransfer.files];showFiles();updSend();};
+drop.ondrop=async e=>{
+  e.preventDefault();drop.classList.remove('over');
+  const roots=[...e.dataTransfer.items].filter(i=>i.kind==='file').map(i=>i.webkitGetAsEntry?.());
+  if(!roots.length||roots.some(r=>!r)){
+    selectFiles([...e.dataTransfer.files].map(file=>({path:file.name,file})));
+    return;
+  }
+  selectFiles([]);
+  try{
+    const items=[];
+    for(const root of roots)await collect(root,items);
+    selectFiles(items);
+  }catch(err){log('读取文件夹失败: '+err.message);}
+};
 async function sendText(){const t=$('text').value;if(!selected||!t){alert('请选择设备并输入文本');return;}try{await j('/api/send',{device:selected,text:t});log('已发起文本发送');$('text').value='';}catch(e){log('发送失败: '+e.message);}}
-async function sendFiles(){if(!selected||!files.length)return;try{const fd=new FormData();fd.append('device',selected);for(const f of files)fd.append('files',f,f.name);const r=await fetch('/api/sendupload',{method:'POST',body:fd});const t=await r.text();if(!r.ok)throw new Error(t||r.status);log('已发起文件发送 ('+files.length+' 个)');}catch(e){log('发送失败: '+e.message);}}
+async function sendFiles(){if(!selected||!files.length)return;try{const fd=new FormData();fd.append('device',selected);fd.append('entries',JSON.stringify(files.map(f=>f.path)));for(const {file} of files)if(file)fd.append('files',file,file.name);const r=await fetch('/api/sendupload',{method:'POST',body:fd});const t=await r.text();if(!r.ok)throw new Error(t||r.status);log('文件发送完成');}catch(e){log('发送失败: '+e.message);}}
 async function loadTasks(){const ts=await j('/api/tasks');const el=$('tasks');if(!ts.length){el.innerHTML='<div style="color:var(--mut)">暂无任务</div>';return;}el.innerHTML=ts.slice().reverse().map(t=>{const pct=t.bytes?Math.min(100,Math.round(t.done/t.bytes*100)):(t.state==='done'?100:0);const cls=t.state==='error'?'err':t.state==='done'?'ok':t.state==='rejected'?'err':'';return '<div class="task"><div class="top"><div class="name">'+(t.direction==='send'?'⬆ ':'⬇ ')+esc(t.files.join(', ')||t.kind)+'</div><div class="st">'+ (t.direction==='send'?'→ ':'← ') + esc(t.peerName) + ' · <span class="pill">'+esc(t.state)+'</span></div></div><div class="bar"><i style="width:'+pct+'%;background:'+(t.state==='error'?'var(--err)':t.state==='done'?'var(--ok)':'var(--acc)')+'"></i></div><div class="st" style="margin-top:4px">'+fmt(t.done)+' / '+fmt(t.bytes)+' · '+pct+'%'+(t.error?' · <span style="color:var(--err)">'+esc(t.error)+'</span>':'')+'</div></div>';}).join('');}
 async function loadPending(){const ps=await j('/api/pending');const el=$('pending');$('pendingEmpty').style.display=ps.length?'none':'block';el.innerHTML='';for(const p of ps){const div=document.createElement('div');div.className='incoming';div.innerHTML='<div class="title">'+esc(p.peer.nickname)+' 想发送'+esc(p.meta.kind==='text'?'文本':'文件')+'</div><div class="files">'+(p.meta.kind==='text'?esc((p.meta.text&&p.meta.text.text)||''):p.meta.files.map(f=>esc(f.task_fileName)+' ('+fmt(f.task_fileSize)+')').join('<br>'))+'</div><div class="row"><button class="ok" onclick="decide(\''+p.id+'\',true)">接收</button><button class="err" onclick="decide(\''+p.id+'\',false)">拒绝</button></div>';el.appendChild(div);}}
 async function decide(id,a){try{await j('/api/decide',{id,accept:a});log(a?'已接受 '+id:'已拒绝 '+id);loadPending();}catch(e){log('操作失败: '+e.message);}}

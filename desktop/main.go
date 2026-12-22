@@ -18,6 +18,7 @@ import (
 	"github.com/wailsapp/wails/v3/pkg/application"
 	"github.com/wailsapp/wails/v3/pkg/events"
 	"honshare/internal/node"
+	"honshare/internal/outgoing"
 	"honshare/internal/proto"
 )
 
@@ -28,9 +29,10 @@ var assets embed.FS
 var icon []byte
 
 type File struct {
-	ID   uint64
-	Name string
-	Size int64
+	ID        uint64
+	Name      string
+	Size      int64
+	Directory bool
 }
 type Request struct {
 	ID, Peer, Kind string
@@ -39,7 +41,7 @@ type Request struct {
 }
 type State struct {
 	Alias, ShareNickname           string
-	AlwaysAllow, Working           bool
+	AlwaysAllow, Working, Packing  bool
 	Invisible, Limited             bool
 	KnownSenders                   int
 	LANName                        string
@@ -82,6 +84,7 @@ type Desktop struct {
 	paths                              map[uint64]string
 	next                               uint64
 	sending                            atomic.Bool
+	packing                            atomic.Bool
 	receiveMu                          sync.Mutex
 	alwaysAllow                        atomic.Bool
 	hidden                             atomic.Bool
@@ -92,7 +95,7 @@ type Desktop struct {
 func (d *Desktop) Snapshot() State {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	s := State{Working: d.sending.Load(), Alias: d.alias, ShareNickname: d.shareNickname, AlwaysAllow: d.alwaysAllow.Load(), Mica: useMica, Name: d.name, Folder: d.folder, Failure: d.failure, Ready: d.ready, Message: d.message, Files: append([]File(nil), d.files...)}
+	s := State{Packing: d.packing.Load(), Working: d.sending.Load(), Alias: d.alias, ShareNickname: d.shareNickname, AlwaysAllow: d.alwaysAllow.Load(), Mica: useMica, Name: d.name, Folder: d.folder, Failure: d.failure, Ready: d.ready, Message: d.message, Files: append([]File(nil), d.files...)}
 	if !d.ready {
 		return s
 	}
@@ -213,15 +216,17 @@ func (d *Desktop) listen() {
 
 func (d *Desktop) add(paths []string) error {
 	var chosen []File
-	for _, path := range paths {
-		st, err := os.Stat(path)
+	for i, path := range paths {
+		st, err := outgoing.Inspect(path)
 		if err != nil {
 			return err
 		}
-		if !st.Mode().IsRegular() {
-			return fmt.Errorf("请先压缩文件夹或选择普通文件：%s", st.Name())
+		paths[i] = st.Path
+		f := File{Name: st.Name(), Directory: st.IsDir()}
+		if !st.IsDir() {
+			f.Size = st.Size()
 		}
-		chosen = append(chosen, File{Name: st.Name(), Size: st.Size()})
+		chosen = append(chosen, f)
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -252,6 +257,15 @@ func (d *Desktop) Choose() error {
 	}
 	return d.add(paths)
 }
+
+func (d *Desktop) ChooseFolder() error {
+	paths, err := d.app.Dialog.OpenFile().AttachToWindow(d.win).CanChooseFiles(false).CanChooseDirectories(true).SetTitle("选择要打包发送的文件夹").PromptForMultipleSelection()
+	if err != nil {
+		return err
+	}
+	return d.add(paths)
+}
+
 func (d *Desktop) ClearFiles() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -327,37 +341,56 @@ func (d *Desktop) Send(target string, textMode bool, body string) (result error)
 	}
 	if lan {
 		if textMode || len(paths) == 0 {
-			return errors.New("同 Wi-Fi 模式请选择文件发送")
+			return errors.New("同 Wi-Fi 模式请选择文件或文件夹发送")
 		}
-		if err := d.sendLAN(target, files, paths); err != nil {
+	} else {
+		device, err := d.n.Resolve(target)
+		if err != nil || device.TableKey() != target {
+			return errors.New("设备已离线，请重新选择")
+		}
+		if peer(device).Waiting {
+			return errors.New("请打开手机的荣耀分享或华为分享，等待蓝牙发现后再发送")
+		}
+		if device.BLEAddr != "" && d.n.BLEInfo()["enabled"] != true {
+			return errors.New("蓝牙未就绪，请重新检测")
+		}
+		if textMode {
+			if strings.TrimSpace(body) == "" {
+				return errors.New("请输入文字")
+			}
+			_, err = d.n.SendText(target, body)
 			return err
 		}
-		for _, f := range files {
-			d.Remove(f.ID)
-		}
-		return nil
-	}
-	device, err := d.n.Resolve(target)
-	if err != nil || device.TableKey() != target {
-		return errors.New("设备已离线，请重新选择")
-	}
-	if peer(device).Waiting {
-		return errors.New("请打开手机的荣耀分享或华为分享，等待蓝牙发现后再发送")
-	}
-	if device.BLEAddr != "" && d.n.BLEInfo()["enabled"] != true {
-		return errors.New("蓝牙未就绪，请重新检测")
-	}
-	if textMode {
-		if strings.TrimSpace(body) == "" {
-			return errors.New("请输入文字")
-		}
-		_, err = d.n.SendText(target, body)
-		return err
 	}
 	if len(paths) == 0 {
-		return errors.New("请先添加文件")
+		return errors.New("请先添加文件或文件夹")
 	}
-	_, err = d.n.SendFiles(target, paths)
+	for _, f := range files {
+		if f.Directory {
+			d.packing.Store(true)
+			d.mark()
+			break
+		}
+	}
+	prepared, cleanup, err := outgoing.Prepare(paths)
+	d.packing.Store(false)
+	d.mark()
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+	for i, f := range prepared {
+		// The picker stores absolute paths. Only directories get a new path.
+		if files[i].Directory != (paths[i] != f.Path) {
+			return fmt.Errorf("所选项目类型已改变，请重新选择：%s", files[i].Name)
+		}
+		paths[i], files[i].Name, files[i].Size = f.Path, f.Name(), f.Size()
+	}
+	if lan {
+		err = d.sendLAN(target, files, paths)
+	} else {
+		_, err = d.n.SendPrepared(target, prepared)
+	}
 	if err == nil {
 		for _, f := range files {
 			d.Remove(f.ID)

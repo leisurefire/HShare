@@ -1,6 +1,6 @@
-# HShare 0.1.11 桌面版
+# HShare 0.1.12 桌面版
 
-Windows x64 便携版需将 HShare.exe 、hshare_lan.dll 与 honshare-winrt.exe 保持在一起，使用系统 WebView2。双击 HShare-0.1.11-windows-amd64-setup.exe 安装到当前用户。默认目录为 %LOCALAPPDATA%\Programs\HShare，首次安装可浏览选择空目录。升级沿用已登记的目录。若要更换位置，请先从 Windows 设置卸载旧版。切换版本前从托盘退出旧版。关闭主窗口会保留后台接收。
+Windows x64 便携版需将 HShare.exe 、hshare_lan.dll 与 honshare-winrt.exe 保持在一起，使用系统 WebView2。双击 HShare-0.1.12-windows-amd64-setup.exe 安装到当前用户。默认目录为 %LOCALAPPDATA%\Programs\HShare，首次安装可浏览选择空目录。升级沿用已登记的目录。若要更换位置，请先从 Windows 设置卸载旧版。切换版本前从托盘退出旧版。关闭主窗口会保留后台接收。
 
 ## 窗口与快捷键
 
@@ -69,5 +69,9 @@ Windows x64 便携版需将 HShare.exe 、hshare_lan.dll 与 honshare-winrt.exe 
 内置插件共用 WinRT 扫描和 GATT 服务，按默认蓝牙设备和驱动接口选择广播方案。插件编入应用，无需额外安装。Windows 的 [GATT 广播参数](https://learn.microsoft.com/en-us/uwp/api/windows.devices.bluetooth.genericattributeprofile.gattserviceprovideradvertisingparameters) 可发布可连接服务，服务数据受可用空间限制。[应用无法直接指定扫描响应](https://learn.microsoft.com/en-us/answers/questions/953600/how-to-add-custom-data-to-scan-response-in-uwp-app)。[Windows 厂商 HCI 接口](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/bthioctl/ni-bthioctl-ioctl_bth_hci_vendor_command) 面向特定厂商命令，要求加载驱动权限。此版本未安装内核驱动。
 
 ## 收发文件
+
+点击「选择文件夹」或按 Ctrl+Shift+O 添加文件夹，也可以把多个文件夹和普通文件一起拖入发送区。点击发送后，每个文件夹会单独打包为同名 ZIP，保留最外层文件夹、子目录、空目录和隐藏文件。与本批文件重名时，自动为 ZIP 加上编号。蓝牙直连和同 Wi-Fi 均可发送，接收方保存 ZIP 后自行解压。
+
+打包需要系统临时目录有足够的可用空间。请先检查文件夹中是否有不希望分享的内容。遇到符号链接、目录联接、特殊文件或无法读取的内容时，整批停止发送。发送完成或失败后会清理临时 ZIP，失败时保留发送列表供重试。
 
 选择附近设备，拖入文件或切到文字页，确认接收方后发送。Ctrl+O 选择文件，Ctrl+Enter 发送。默认逐次确认收件。可在「发现设置 → 始终允许接收」阅读风险提示并确认开启。开启后，蓝牙直连和同 Wi-Fi 的收件请求会自动同意，托盘运行和重启后继续生效。关闭后恢复逐次确认。默认接收目录为用户目录下的 Downloads\HShare。传输记录和最近一次异常仅保留到退出。

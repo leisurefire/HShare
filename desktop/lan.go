@@ -535,7 +535,12 @@ func (d *Desktop) sendLAN(peer string, files []File, paths []string) error {
 	select {
 	case err := <-result:
 		if err == nil && len(paths) == 1 {
-			go d.hashLANFile(id, paths[0], task.Bytes)
+			if files[0].Directory {
+				// The temporary ZIP is removed as soon as sendLAN returns.
+				d.hashLANFile(id, paths[0], task.Bytes)
+			} else {
+				go d.hashLANFile(id, paths[0], task.Bytes)
+			}
 		}
 		return err
 	case <-d.stop:

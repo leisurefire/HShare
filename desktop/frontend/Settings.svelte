@@ -158,7 +158,7 @@
    {#if model?.LAN}
     <p>设备名　{model.LANName}</p><p>所选网卡　{model.LAN}</p><p>监听地址　{model.LANFailed?'已断开':model.LANAddresses?.join('、')||'等待网络恢复'}</p>
     <p>手机上打开华为分享并设为所有人可见。若一直找不到设备，检查路由器的访客隔离及 Windows 防火墙的专用网络权限。</p>
-    <p class="diagnosis">内置 NekoDrop 华为分享 · GPL-3.0 · HShare 0.1.11</p>
+    <p class="diagnosis">内置 NekoDrop 华为分享 · GPL-3.0 · HShare 0.1.12</p>
    {/if}
    {#if model.Invisible}<p class="warning">请先在「接收与可见性」选择所有人可发现。</p>{/if}
    </section>
@@ -221,7 +221,7 @@
      {/each}
      {#if model?.Stage}<div>最近进度　{model.Stage}</div>{/if}
      <div>广播启动仅代表系统已接受，请在手机分享面板确认电脑是否可见。</div>
-     <div>HShare 0.1.11</div>
+     <div>HShare 0.1.12</div>
     </div>
    </details>
    </section>
