@@ -1,0 +1,10 @@
+/work/
+/release/
+/honshare.exe
+/honshare-winrt.exe
+/desktop/frontend/dist/
+/desktop/frontend/node_modules/
+/native/lan/target/
+*.log
+.env
+.env.*

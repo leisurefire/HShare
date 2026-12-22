@@ -1,0 +1,265 @@
+# HONOR Share & Huawei Share — Multi-Layer Wire Protocol Specification
+
+This document describes the wire protocols implemented by `honshare` for interoperability with **HONOR Share (MagicOS)** and **Huawei Share (HarmonyOS)** devices, as well as the `honshare` LAN direct protocol.
+
+---
+
+## 1. End-to-End Transfer Architecture
+
+A phone ↔ PC transfer runs across six protocol layers:
+
+```text
+1. Discovery       BLE legacy multi-adv (0x027D / 0x09C6 MfgData + 0xFE35 ScanRsp)
+                   + optional LAN CoAP (UDP 5684 / 5700) for full name/IP correlation
+2. BLE Control     BLE GATT Service 0xFE35 (Write 0x2A00, Notify 0x2A01)
+                   carrying encrypted CCMP v4/v5 frames (RSA-2048 OAEP + AES-256-CFB)
+3. Link Setup      CCMP ModResource (4) NegoReq + ModWifiP2p (33) SendGcInfo
+                   -> PC starts Wi-Fi Direct Legacy AP Group Owner (192.168.137.1)
+4. P2P Control     TCP CCMP v4/v5 over Wi-Fi Direct link
+                   -> ModResource SocketCreateReq allocates DTCP:Cmd and DTCP:Data ports
+5. Session Setup   DTCP:Cmd (newline ASCII) + DTCP:Data (big-endian binary preview + avatar)
+6. Bulk Transfer   DFile UDP (UDP 63127) with type-5 selective block retransmission
+```
+
+---
+
+## 2. Layer 1: BLE Discovery Advertising
+
+### 2.1 Identifiers & Service UUIDs
+
+- **Manufacturer Company IDs**: `0x027D` (Huawei — shared across Huawei Share and HONOR Share discovery), `0x09C6` (HONOR).
+- **16-bit Service UUID**: `0xFE35` (used both in `AD Type 0x16` Service Data inside `SCAN_RSP` and as the GATT control service).
+- **GATT Characteristics under `0xFE35`**:
+  - `0x2A00`: Client-to-Server write channel (`Write` / `WriteWithoutResponse`).
+  - `0x2A01`: Server-to-Client notification channel (`Notify` / `Indicate`).
+  - `0x2A02` / `0x2A03`: Secondary write/notify pair (registered for compatibility).
+
+### 2.2 Compact Advertisement TLV Encoding
+
+Payload fields inside `0x0E`, `0x0F`, `0x1E`, `0x1F`, and `0x2F` use a 1-byte compact header:
+
+```text
+byte 0:  [ type (bits 7..5, 0..7) | length (bits 4..0, 0..31) ]
+bytes 1..length: value
+```
+
+| Type | Meaning |
+| --- | --- |
+| `0` | 6-byte device summary (`12` uppercase hex chars) |
+| `1` | Account hash |
+| `2` | Short nickname (UTF-8) |
+| `3` | Bluetooth / display device name (UTF-8) |
+| `4` | Capability / ability bytes |
+| `7` | 20-byte RSA public-key `DeviceHash` |
+
+### 2.3 Primary Discovery Frame (`0x0E` in `ADV_IND`, `0x0F` in `SCAN_RSP`)
+
+**`ADV_IND` Manufacturer Data (`0xFF`, Company `0x027D`):**
+
+```text
+[0x0E] [flagsHi] [flagsLo] [businessData (6 bytes)] [TLV 0: 0x06 + 6B summary]
+```
+
+- **Capability Flags (`flagsHi << 8 | flagsLo`)**:
+  - `0x5389`: HONOR Share PC profile (device type PC, `nearbyVer = 9`).
+  - `0x53F8`: Huawei Share PC profile (device type PC, 5 GHz + NoGC full capability bits `0xF8`).
+  - `0x5289`: Huawei Share legacy PC profile.
+  - `0x9080` / `0x9000`: HarmonyOS / Huawei phone profile.
+- **Business Data (6 bytes)**:
+  - `01 00 01 01 00 01`: Publish + Subscribe (active receiver & scanner).
+  - `00 00 00 01 00 01`: Publish-only (waiting to receive).
+
+**`SCAN_RSP` Service Data (`0x16`, UUID `0xFE35`):**
+- HONOR profile: `[0x0F] [TLV3: (3<<5)|len | btName UTF-8]`
+- Huawei / Dual profile: `[0x0F] [optional TLV2: distinct sharing nickname] [TLV3: device name]`, capped at 27 bytes so the full `0x16` AD section fits within a 31-byte legacy `SCAN_RSP` packet.
+
+### 2.4 Secure Discovery & Correlation Frames (`0x1F`/`0x2F` and `0x1E`)
+
+`DeviceHash` (20 bytes) is computed from the peer's X.509 SubjectPublicKeyInfo DER RSA-2048 public key:
+
+```text
+DeviceHash = HMAC-SHA256(key = rsaPubDER[0:16], msg = rsaPubDER)[0:20]
+```
+
+- **Slot 1 (`0x1F` + `0x2F`)**:
+  - `ADV_IND` (`0x027D`): `[0x1F] [0xF4 (type=7, len=20)] [20-byte DeviceHash]`
+  - `SCAN_RSP` (`0xFE35`): `[0x2F] [0x03 0x00 0x03] [6-byte summary] [3-byte CRC/salt]`
+- **Slot 2 (`0x1E`, Huawei Share / Dual profile)**:
+  - `ADV_IND` (`0x027D`): `[0x1E] [0xF4 (type=7, len=20)] [20-byte DeviceHash]`
+
+### 2.5 Multi-Slot Advertising & Windows Constraints
+
+- HarmonyOS / MagicOS phones require connectable legacy `ADV_IND` (`0x027D`) paired with `SCAN_RSP` (`0xFE35`) on the same Bluetooth address (`Public` MAC matching GATT `0xFE35`).
+- Standard Windows WinRT `BluetoothLEAdvertisementPublisher` only emits non-connectable `ADV_NONCONN_IND` without custom `SCAN_RSP`, while `GattServiceProvider` limits custom service data and does not attach arbitrary `0x027D` manufacturer data.
+- On supported Intel/Realtek Bluetooth adapters with OEM multi-adv interfaces, `honshare` supports opt-in multi-slot advertising (`-ble-backend intel-ioctl | realtek-dll | auto-oem`) and re-arms connectable advertising handles after each BLE GATT connection (required by Bluetooth 5.0 Core Spec when a peripheral accepts a connection).
+
+---
+
+## 3. Layer 2: LAN CoAP Discovery (UDP 5684 / 5700)
+
+Nearby HarmonyOS / HONOR devices on the same LAN broadcast CoAP JSON discovery frames on UDP **5684** (device discovery) and UDP **5700** (share discovery).
+
+- Payload carries `deviceName`, `deviceId` (UDID), `wlanIp`, `coapPort`, `capabilityBitmap`, and `extendServiceData` (which includes `summary:<40-hex DeviceHash>`).
+- `honshare` correlates BLE advertisements (whose 24-byte `0x0F` names may be truncated with `"..."`) with CoAP LAN records using `DeviceHash`, `BLESummary`, `UDID`, and prefix matching to display full untruncated device names and enable multi-transport routing (`ble+lan`).
+
+---
+
+## 4. Layer 3: CCMP v4/v5 Control Channel
+
+CCMP runs identically over **BLE GATT (`2A00`/`2A01`)** and over the **Wi-Fi Direct P2P TCP** control socket.
+
+### 4.1 Wire Framing & EA Varints
+
+Every CCMP frame begins with `0x7F`:
+
+```text
+[0x7F] [ver(EA)] [module(EA)] [flags(EA)] [encHeader...] [payloadLen(EA)] [payload...] [CRC-16/IBM (2B BE)]
+```
+
+- **EA Varint**: 7 bits per byte, LSB-first; MSB (`0x80`) is `0` on continuation bytes and `1` on the **final** byte (e.g., `0 -> 0x80`, `1 -> 0x81`, `4 -> 0x84`).
+- **CRC-16/IBM**: Computed over the frame body excluding sync byte and CRC trailer (polynomial `0xA001`, init `0x0000`).
+
+### 4.2 Encryption Modes
+
+| `encFlag` | Header | Key Derivation & Cipher |
+| --- | --- | --- |
+| `0` (`EncPlain`) | `80 80` | Unencrypted (initial version/summary/encFlag negotiation) |
+| `1` (`EncCFB`) | `81 8a 81 88 <8B salt>` | `K = HMAC-SHA256(RootKey, salt)[0:16]`, `IV = SHA256(salt)[0:16]`, AES-128-CFB128 |
+| `2` (`EncSession`) | `82 92 81 90 <16B IV>` | `K = HMAC-SHA256(IV[0:8], sessionAesKey)`, AES-256-CFB128 |
+
+### 4.3 Handshake State Machine (`ModControl = 0`)
+
+Payload is a sequence of EA-encoded TLVs `[tag(EA)][len(EA)][value]`:
+
+1. **Capabilities & Identity (`EncPlain`)**:
+   - Initiator sends `TagVersionReq(1)` (`0x04` or `0x05`), `TagSummaryReq(3)` (12-ASCII summary), `TagEncryptFlagReq(5)` (`0x02`).
+   - Responder accepts **both** combined multi-TLV frames (`[1,3,5] -> [2,4,6]`) and sequential single-TLV frames (`1->2`, `3->4`, `5->6`) for full HONOR + Huawei compatibility.
+2. **RSA-2048 Session Key Exchange (`EncCFB`, CCMP v4/v5)**:
+   - Initiator sends `TagSupportedVerReq(11)`, `TagPubKeyReq(9)` (X.509 DER RSA-2048 pubkey), and `TagBtMacReq(13)`.
+   - Responder replies with `TagSupportedVerResp(12)`, `TagPubKeyResp(10)`, and `TagAesKeyResp(14)` containing a random 32-byte AES-256 session key encrypted with the peer's RSA public key using **RSAES-OAEP (SHA-256 digest, MGF1-SHA-1)**.
+3. All subsequent messages on the session use `EncSession` (`encFlag = 2`).
+
+### 4.4 Resource & Wi-Fi P2P Commands
+
+- **`ModResource = 4`**:
+  - `ResCmdNegoReq (1)` / `ResCmdNegoResp (2)`: Exchanges `businessId`, `businessType`, `reqChannel`, 5 GHz capability, current STA frequency (`apFreq`), peer BLE summary, and HarmonyOS/Huawei device markers (tags `12` / `15`).
+  - `ResCmdSocketCreateReq (3)` / `ResCmdSocketCreateResp (4)`: Requests ephemeral TCP listener ports over the P2P link tagged `"DTCP:Cmd"` and `"DTCP:Data"`.
+- **`ModWifiP2p = 33`**:
+  - `P2pCmdSendPcSummary (9)`: Sent by PC initiator to identify its BLE summary.
+  - `P2pCmdSendGcInfo (1)` / `(2)`: Delivers Wi-Fi Direct Legacy AP credentials (`IP`, `SSID`, `P2P MAC`, `Passphrase`, `Freq`, `P2P TCP Port`) in either **Huawei** (`FormatGcInfoHuawei`, 5-field + port payload) or **HONOR** (`FormatGcInfoHonor`, paired with `ResCmdNegoResp`) wire format.
+  - `P2pCmdDisconnectReq` / `Resp`: Clean P2P teardown notification.
+
+---
+
+## 5. Layer 4: Wi-Fi Direct Legacy AP Group Owner
+
+- Started via Windows WinRT `WiFiDirectAdvertisementPublisher` with `LegacySettings.IsEnabled = true` (`DIRECT-xx-HonShare`, WPA2 passphrase, Group Owner IP `192.168.137.1`).
+- Frequency is aligned with the PC's current active WLAN STA channel (queried via `wlanapi.dll`, e.g., `5180 MHz` on 5 GHz) to minimize radio channel-switching loss; falls back to `2437 MHz` (ch 6) on Ethernet-only hosts with an idle Wi-Fi adapter.
+- P2P TCP sockets use TCP KeepAlive (5 s) plus a 2 s teardown grace timer after `DTCP:Cmd` finishes so half-open Wi-Fi Direct drops cannot lock the GO resource.
+
+---
+
+## 6. Layer 5: DTCP Command & Preview Channels
+
+### 6.1 `DTCP:Cmd` (Newline-Terminated ASCII over TCP)
+
+Typical Phone → PC transfer sequence:
+
+```text
+PC    -> Phone:  Huawei.DTCP.Version:700\n
+Phone -> PC:     Huawei.DTCP.Version:900\n
+PC    -> Phone:  -<randomSessionDigits>\n
+   (Phone opens DTCP:Data TCP socket, sends preview; PC replies 0x00000000 header image)
+PC    -> Phone:  previewOK\n
+   (minimum 500 ms pacing gap before confirm so HarmonyOS SendSession enters WAIT_FOR_CONFIRM)
+PC    -> Phone:  confirm\n
+Phone -> PC:     dfileCreateSocketServerReq\n
+PC    -> Phone:  DfileStartServerOk\n
+   (DFile UDP 63127 transfers file payload)
+Phone -> PC:     DfileFinishOk\n
+```
+
+Additional control lines:
+- `KeepAlive` → `KeepAliveACK` (handled both during user-confirmation waits and during long file transfers).
+- `cancel` → `cancelACK` (sender cancellation; receiver immediately resets partial DFile session state).
+- `reject` / `rejectOK` (receiver refusal).
+- `notEnoughSpace`, `DfileBatchFinishOk`, `DfilePercent#<0..100>`.
+
+### 6.2 `DTCP:Data` (Big-Endian Binary Preview Stream)
+
+All strings are length-prefixed `[u16 BE len][UTF-8 bytes]`; blobs are `[u32 BE len][bytes]`:
+
+```text
+str16   sessionID        (e.g. "-1598799793")
+u64     totalSize
+u32     shareInfoType    (6 = file)
+u32     previewType      (1 = MediaPreviewInfo, 2 = FilePreviewInfo)
+str16   senderName
+str16   infoLabel        ("FileInfo")
+str16   content          ("{content:content}")
+str16   source           ("source")
+str16   previewName      (first filename)
+u64     previewSize      (totalSize repeated)
+-- if previewType == 2 (FilePreviewInfo):
+   u32  totalFileCount
+-- if previewType == 1 (MediaPreviewInfo):
+   u32  thumbCount
+   repeat thumbCount: blob thumbnailJPEG
+   blob extTLV           (repeated [u8 tag][u32 len=4][u32 val]: 1=imageNum, 2=videoNum, 3=apkNum)
+u32     fileCount
+repeat fileCount:
+   str16 fileName
+   str16 relPath
+   str16 displayName
+   u64   fileSize
+   str16 mimeType        ("image/*", "video/*", "notMedia")
+```
+
+After receiving the preview, the receiver writes a 4-byte length-prefixed optional avatar image (`0x00000000` for none).
+
+> **Note on File Modification Time (`mtime`)**: Neither `DTCP:Data` nor `DFile FILE_HEADER` carries a file modification timestamp (`mtime`) on the wire. Native Phone ↔ PC files therefore receive the local save timestamp on disk.
+
+---
+
+## 7. Layer 6: DFile UDP Bulk Transport (UDP 63127)
+
+### 7.1 Outer Frame Header (8 Bytes, Big-Endian)
+
+```text
+byte 0     type       1=FILE_HEADER, 2=FILE_HEADER_CONFIRM, 4=FILE_DATA,
+                      5=FILE_TRANSFER_DATA_ACK, 6=FILE_TRANSFER_DONE,
+                      7=FILE_TRANSFER_DONE_ACK, 8=SETTING, 11=RESPOND
+byte 1     flags      for type 4: 0x00=first, 0x01=mid, 0x03=last/single (bit 1 = END; bit 2 = retransmit)
+bytes 2-3  reserved   0x0000
+bytes 4-5  transId    1-based session ID (0 for SETTING / RESPOND)
+bytes 6-7  payloadLen byte length following the 8-byte header
+```
+
+Maximum UDP payload is **1472 bytes** (`8` header + `6` data sub-header + **1458 bytes** file data per block).
+
+### 7.2 Control & Data Payloads
+
+- **`type 8` (`SETTING`)**: `u16 mtu (1472) | u16 connType (1) | u32 capability (1)` (plus optional sender extension bytes). Receiver replies with **`type 11` (`RESPOND`, 16B)** and **`type 8` (`SETTING`, 8B)**.
+- **`type 1` (`FILE_HEADER`)**: `u16 fileCount | repeat (u16 fileId | u64 fileSize | u16 nameLen | UTF-8 name)`.
+- **`type 2` (`FILE_HEADER_CONFIRM`)**: `repeat u16 fileId`.
+- **`type 4` (`FILE_DATA`)**: `u16 fileId | u32 seq (0-based) | data[<=1458]`.
+- **`type 5` (`FILE_TRANSFER_DATA_ACK`)**:
+  ```text
+  u16 recvFrameRate   (0 when complete; positive hint e.g. 200 when requesting retries)
+  u32 curRetryCount   (0 when complete; number of missing blocks requested)
+  repeat N (max 200 per UDP datagram):
+     u16 fileId
+     u32 missingSeq
+  ```
+  When all blocks are received (`N = 0`), payload is `00 00 00 00 00 00` (6 zero bytes).
+- **`type 6` (`FILE_TRANSFER_DONE`)**: `repeat u16 completedFileId`.
+- **`type 7` (`FILE_TRANSFER_DONE_ACK`)**: Empty payload (sent 3× by sender on completion).
+
+---
+
+## 8. Layer 7: `honshare ↔ honshare` Direct LAN Protocol
+
+For PC ↔ PC transfers without BLE/Wi-Fi Direct overhead:
+- **Discovery**: UDP broadcast beacons on port **16777** (`HONORSHARE/1` JSON).
+- **Control Channel**: TCP port **16778**, `0x4C48` (`"HL"`) framed, authenticated via ephemeral **X25519 + HMAC-SHA256 + AES-256-CFB** with checkability TLV exchange (`[type:u8][len:LEB128][val]`).
+- **Data Channel**: Ephemeral TCP socket carrying `0x4454` (`"DT"`) frames, JSON `FileMeta` (including `task_mtime` in Unix milliseconds so receiver restores peer `mtime` via `os.Chtimes`), 256 KiB data chunks, and per-file ACKs.

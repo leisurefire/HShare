@@ -1,0 +1,20 @@
+HShare 0.1.9 / Huawei Share LAN module (modified 2026-12-21)
+
+native/lan is adapted from the NekoDrop contributors' GPL-3.0-only
+rust/crates/nekodrop-huaweishare, based on anDrop. Source revision
+33795c98d182fb711299902525b54431923dcd03. The tuning module retains
+its upstream license notice. Dependencies retain their own licenses.
+
+https://github.com/zheznanohana/nekodrop/tree/33795c98d182fb711299902525b54431923dcd03/rust/crates/nekodrop-huaweishare
+https://github.com/TakeruF/androp
+
+Changes include a cdylib API for in-process use, a session event queue,
+desktop-managed configuration, adapter selection and recovery, discovery state, and
+tests. See GPL-3.0.txt and HShare-source.zip for license and source.
+This program is provided without warranty.
+
+Build with Windows x64, Rust MSVC 1.98.1, Windows SDK, Go 1.27.5, Node
+24 and pnpm 11.25.0. In a developer shell, fetch the locked Rust dependencies
+with cargo fetch --locked in native/lan when needed. Run scripts/build-desktop.ps1
+from the source root. The desktop loads hshare_lan.dll in its own process.
+honshare-winrt.exe provides the separate Windows Bluetooth bridge.

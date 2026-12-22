@@ -1,0 +1,177 @@
+package proto
+
+import (
+	"encoding/hex"
+	"testing"
+)
+
+// Captured DFile UDP datagrams (Wi-Fi Direct interface, UDP 63127/57652).
+const (
+	dfHello  = "080000000000006705c00001000000010000000000000040000005c00000026c756e6b6e6f776e000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000100010000000a00000000000000"
+	dfList   = "010000000001002c00010001000000000002c61f001e73637265656e73686f745f32303236313231385f3137353535312e706e67"
+	dfList23 = "01000000000100130001000100000000000000940005312e747874"
+	dfAck    = "02000000000100020001"
+	dfData0  = "04000000000105b800010000000089504e470d0a1a0a0000000d49484452000004c3000003430806000000a0fed86d000000017352474200aece1ce90000000473424954080808087c0864880000200049444154785eec5d07781cd5d53d53b7a8cbb2e55eb00dc6549bde6b4249424f48212484f003092d107a20a4d07b6821a143288184de091d8c0dd8f4e28231ee96d5b575daff9db7daf56ab592255b16c2dccbb7583bf3e6bd3767766767ce9c7baee6384e8022619a6691a5036b5110ac9a7afedff9b3ec6af9c0da13998d2020087c9b1090f3d2b7e968cbbe0a028280202008080282c09a2020d74b6b829a6c23087c7d08689ad669f0fc65d9bff96fb1b69d365eb70b5e1ef88c573700e4033800c0ec66a6b24a101004040141401010040401414010100404014140101004040141602020a00f8449c81c040141401010040401414010100404014140101004040141401010040481fe4040c8b0fe4059c610040401414010100404014140101004040141401010040401414010181008081936200e834c42101004040141401010040401414010100404014140101004040141a03f101032ac3f5096310401414010100404014140101004040141401010040401414010100406040242860d88c3209310040401414010100404014140101004040141401010040401414010e80f04840ceb0f94650c41401010040401414010100404014140101004040141401010040481018180906103e230c82404014140101004040141401010040401414010100404014140101004fa030121c3fa036519431010040401414010100404014140101004040141401010040401416040202064d880380c320941401010040401414010100404014140101004040141401010040481fe4040c8b0fe4059c610040401414010100404014140101004040141401010040401414010181008081936200e834c42101004040141401010040401414010100404014140101004040141a03f101032ac3f5096310401414010100404014140101004040141401010040401414010100406040242860d88c3209310040401414010100404014140101004040141401010040401414010e80f04840ceb0f94650c41401010040401414010100404014140101004040141401010040481018180906103e230c82404014140101004040141401010040401414010100404014140101004fa030121c3fa036519431010040401414010100404014140101004040141401010040401416040202064d880380c320941401010040401414010100404014140101004040141401010040481fe4040c8b0fe4059c610040401414010100404014140101004040141401010040401414010181008081936200e834c42101004040141401010040401414010100404014140101004040141a03f101032ac3f5096310401414010100404014140101004040141401010040401414010100406040242860d88c3209310040401414010100404014140101004040141401010040401414010e80f04840ceb0f94650c41401010040401414010100404014140101004040141401010040481018180906103e230c82404014140101004040141401010040401414010100404014140101004fa030121c3fa036519431010040401414010100404014140101004040141401010040401416040202064d880380c320941401010040401414010100404014140101004040141401010040481fe4040c8b0fe4059c610040401414010100404014140101004040141401010040401414010181008081936200e834c42101004040141401010040401414010100404014140101004040141a03f101032ac3f5096310401414010100404014140101004040141401010040401414010100406040242860d88c3209310040401414010100404014140101004040141401010040401414010e80f04840ceb0f94650c41401010040401414010100404014140101004040141401010040481018180906103e230c8240401414010100404014140101004040141"
+	dfData1  = "04010000000105b80001000000014010100404014140101004fa030121c3fa036519431010040401414010100404014140101004040141401010040401416040202064d880380c320941401010040401414010100404014140101004040141401010040481fe4040c8b0fe4059c610040401414010100404014140101004040141401010040401414010181008081936200e834c42101004040141401010040401414010100404014140101004040141a03f101032ac3f5096310401414010100404014140101004040141401010040401414010100406040242860d88c3209310040401414010100404014140101004040141401010040401414010e80f04840ceb0f94650c41401010040401414010100404014140101004040141401010040481018180392066318027e1ccfe1ce92fbf80d7da0cdf7311d826b45008088581f67f353b84c00e01a60558166098806e2030744033005d0334fecd1de5dfea0f8981824010ac9a09fff603049e0bdff5002ff30a5c0f81e3c04fa7a1392e34cf83e67a705329c0f7611806ec7018466909eca14310aa1d3250f66e40cce3cebbee5618edb9e71e183e6cd88098934ca26b041cc741636363ae41797905c2e150d71bf4c39aafbe5a8877de79076fbff30e7e75d42f3171e2c47e18150882008eebe6c6b24c135a2fcee1b3de7b0fb5438660f8f0e1fd32dfbe1e64debc79f8df8b2f61686d2d6a87d662e28409a8aeaeeeeb6172fdcd993b172fbef8927a5f5e56869ffce4c7eb6cac81d6f1a2458b505fdfa0a6c5efdb461b6d34d0a628f3e90502c9640aa9740a15e5e5bdd8aa63d3e6e6664c7bebaddcc2cd36dd1423468c58e3fe6443414010100404014140105885809061059f86d4fb33919cfd09824818183e1ac1a8b1c0e0ed3bb4caa34ed4f2c2f7f201fb8621907f63cbbfc95b9a068c1edcfbe77f81f839e02db32212de990934b5c2b24c44c78d4564f4b7f7e2f5934f3ec1c30f3f8200011e7ce8216c327932fe70ee398846a3dfb00fcac0982ec999de90316b326b1212679f736e6ed3df9d723276df6db735e9aa4fb679ecb1c771ebedb7e7fabaf5b63b70c9c517f649dfabeba4aeae0ec71c7b5caed91fcf3f0f53a74c59dd666a3dcf05975d7605e2893806550fc2eebbef86237f7e448fb61d288d5e7ee5553cf9d453b9e99c73f659d86edb6dd7d9f4162f5e8ca79e7e5af53f64f090014b86912caeaaaaea531c1e79f4313cffc20baa4f121e375e7f5d9ff69fdfd9b1c7fd064d4d4d6ad14f7ffa631c78c001eb6cac6f6bc76fbcf926aebffe0645dc6fbdf556d87baf3d7b4d242f5bbe1c37fdfde61c84279d78a29061dfd60f94ecb7202008080282409f232064583ba42d8f3c80a0240a7f8b6d80d1e37240eb4df5d0972e84be7229f4c63a682df5d0da9aa0c55aa12762d09271209582e6a479e703cd7301cf077c0f9a1f001e29120f087c04ba4f9901342eca326801104b008d8d2eea577a88b7794a89a09b267cdf57ea243d006cd3824fb2c573e1f91e7468302d0b5ee0ab97a6ebea29bae7b8482793f01d4f09d034ddc828d2fc009eeb2a758ea66b707df616c0d07498baa16eae79e3c6a5ba65c28a84e0fb0152eccbf560185443e808da95523a029886010f99f1b93b866e42330cf8810fd773e0191a108e40b342d0a0c34fb9f0d30e342aa9744dcdafa424aafe76d22924630904be0f9d73320c750cd897c3b95a062a87d622120923d9d282e615753011c00f48b164e0f4dc000695791a61274e3e0c2b045fd7e11906acb2324cd86557540ca945acbe1e9fbff61a92752b606901a25595b087d4c2a1daabb5057e732b741e073b04ddb61539a65b1602d350ca40a3b41476453950560abdb21cfaa02a58436b618f1e097bdc1884c6affa0c255229b4bcf41a2cdb46f54edbf5f997782077c827e37fbbfe0645846563cc98314284ade1419b3d7b0eaebfe1069c7dd69918f62d52d8edb7dfbe8a2059ba6c9942eed3cf3ec5f4e933b0dd76eb8e9459c343d461b3f7de7b5f11618cfa867aa4d3e9bee8b6dffae06fd1"
+	dfFinish = "0700000000010000"
+	dfResp   = "0b000000000000100000011f0000011fffffffc600000000"
+	dfSetPC  = "080000000000000805c0000100000001"
+	dfFlow5  = "0500000000010006000000000000"
+	dfFlow6  = "06000000000100020001"
+)
+
+func hx(t *testing.T, s string) []byte {
+	t.Helper()
+	b, err := hex.DecodeString(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func TestDFileCapturedFrames(t *testing.T) {
+	f, err := DecodeDFileFrame(hx(t, dfList))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.Type != DFileTypeList || f.Flags != 0 || f.Session != 1 || int(f.Length) != len(f.Payload) {
+		t.Fatalf("list frame: %+v", f)
+	}
+	list, err := DecodeDFileList(f.Payload)
+	if err != nil || len(list) != 1 {
+		t.Fatalf("decode list: %v %+v", err, list)
+	}
+	if list[0].Name != "screenshot_20261218_175551.png" || list[0].Size != 0x2c61f || list[0].FileID != 1 {
+		t.Fatalf("entry: %+v", list[0])
+	}
+	// Re-encode must round-trip to the exact captured bytes.
+	if got := hex.EncodeToString(f.Encode()); got != dfList {
+		t.Fatalf("re-encode list:\n%s\n%s", got, dfList)
+	}
+	if got := hex.EncodeToString(EncodeDFileList(1, list[0])); got != dfList[16:] {
+		t.Fatalf("EncodeDFileList mismatch:\n%s\n%s", got, dfList[16:])
+	}
+
+	// Verify udp23 1.txt header list too.
+	f23, err := DecodeDFileFrame(hx(t, dfList23))
+	if err != nil {
+		t.Fatal(err)
+	}
+	l23, err := DecodeDFileList(f23.Payload)
+	if err != nil || len(l23) != 1 || l23[0].FileID != 1 || l23[0].Size != 148 || l23[0].Name != "1.txt" {
+		t.Fatalf("list23: %+v err=%v", l23, err)
+	}
+
+	// Multi-file list round-trip with 64-bit size.
+	multi := []DFileFileInfo{
+		{FileID: 1, Size: 5 << 30, Name: "big.iso"},
+		{FileID: 2, Size: 42, Name: "note.txt"},
+	}
+	decMulti, err := DecodeDFileList(EncodeDFileListMany(multi))
+	if err != nil || len(decMulti) != 2 || decMulti[0] != multi[0] || decMulti[1] != multi[1] {
+		t.Fatalf("multi roundtrip: %+v err=%v", decMulti, err)
+	}
+
+	// Hello carries MTU 1472.
+	hf, err := DecodeDFileFrame(hx(t, dfHello))
+	if err != nil || hf.Type != DFileTypeHello {
+		t.Fatalf("hello: %v %+v", err, hf)
+	}
+	mtu, _, err := DecodeDFileHello(hf.Payload)
+	if err != nil || mtu != 1472 {
+		t.Fatalf("mtu=%d err=%v", mtu, err)
+	}
+
+	// PC Setting and Respond exact bytes.
+	if got := hex.EncodeToString((&DFileFrame{Type: DFileTypeHello, Payload: EncodeDFileSetting(DFileMaxUDP)}).Encode()); got != dfSetPC {
+		t.Fatalf("PC setting mismatch: %s vs %s", got, dfSetPC)
+	}
+	if got := hex.EncodeToString((&DFileFrame{Type: DFileTypeRespond, Payload: EncodeDFileRespond()}).Encode()); got != dfResp {
+		t.Fatalf("PC respond mismatch: %s vs %s", got, dfResp)
+	}
+
+	// Data segment 0 carries the PNG signature.
+	df, err := DecodeDFileFrame(hx(t, dfData0))
+	if err != nil || df.Type != DFileTypeData || df.Flags != 0 {
+		t.Fatalf("data0: %v %+v", err, df)
+	}
+	dh, data, err := DecodeDFileData(df.Payload)
+	if err != nil || dh.FileID != 1 || dh.Seq != 0 {
+		t.Fatalf("data hdr: %v %+v", err, dh)
+	}
+	if string(data[:4]) != "\x89PNG" {
+		t.Fatalf("data head %x", data[:8])
+	}
+	// Continuation segment has flags 1, seq 1.
+	df1, _ := DecodeDFileFrame(hx(t, dfData1))
+	if df1.Flags != 1 {
+		t.Fatalf("data1 flags=%d", df1.Flags)
+	}
+	dh1, _, _ := DecodeDFileData(df1.Payload)
+	if dh1.Seq != 1 {
+		t.Fatalf("seq=%d", dh1.Seq)
+	}
+	// Re-encode data segment identical.
+	if got := hex.EncodeToString(df.Encode()); got != dfData0 {
+		t.Fatalf("re-encode data:\n%s\n%s", got, dfData0)
+	}
+
+	// Flow5 / Flow6 / Ack / finish / respond exact match.
+	if got := hex.EncodeToString((&DFileFrame{Type: DFileTypeFlow5, Session: 1, Payload: EncodeDFileDataAckOK()}).Encode()); got != dfFlow5 {
+		t.Fatalf("flow5 mismatch: %s vs %s", got, dfFlow5)
+	}
+	if got := hex.EncodeToString((&DFileFrame{Type: DFileTypeFlow6, Session: 1, Payload: EncodeDFileTransferDone([]uint16{1})}).Encode()); got != dfFlow6 {
+		t.Fatalf("flow6 mismatch: %s vs %s", got, dfFlow6)
+	}
+	for _, s := range []string{dfAck, dfFinish, dfResp} {
+		if _, err := DecodeDFileFrame(hx(t, s)); err != nil {
+			t.Fatalf("frame %s: %v", s, err)
+		}
+	}
+}
+
+func TestDFileEncodeData(t *testing.T) {
+	p := EncodeDFileData(1, 7, []byte{1, 2, 3})
+	if hex.EncodeToString(p) != "000100000007010203" {
+		t.Fatalf("encode data: %x", p)
+	}
+	// Length mismatch detection.
+	bad := hx(t, "010000000001002c00")
+	if _, err := DecodeDFileFrame(bad); err == nil {
+		t.Fatal("expected length mismatch error")
+	}
+}
+
+func TestDFileDataAckWireFormat(t *testing.T) {
+	// Empty ACK is 6 zero bytes (recvFrameRate=0, curRetryCount=0, N=0).
+	okPayload := EncodeDFileDataAckOK()
+	if got := hex.EncodeToString(okPayload); got != "000000000000" {
+		t.Fatalf("okPayload=%s want 000000000000", got)
+	}
+	if got := DecodeDFileDataAckMissing(okPayload); len(got) != 0 {
+		t.Fatalf("DecodeDFileDataAckMissing(ok) = %+v, want empty", got)
+	}
+
+	// Non-empty ACK has 6-byte DataRetryFeedback prefix followed by 6-byte units.
+	want := []DFileMissingBlock{
+		{FileID: 1, Seq: 0},
+		{FileID: 1, Seq: 42},
+		{FileID: 2, Seq: 188},
+	}
+	p := EncodeDFileDataAckMissing(want)
+	// Header: recvFrameRate=200 (0x00c8), curRetryCount=3 (0x00000003)
+	// Units:  0001 00000000 | 0001 0000002a | 0002 000000bc
+	wantHex := "00c800000003" + "000100000000" + "00010000002a" + "0002000000bc"
+	if gotHex := hex.EncodeToString(p); gotHex != wantHex {
+		t.Fatalf("EncodeDFileDataAckMissing:\n got=%s\nwant=%s", gotHex, wantHex)
+	}
+	got := DecodeDFileDataAckMissing(p)
+	if len(got) != len(want) {
+		t.Fatalf("decoded len=%d want %d (%+v)", len(got), len(want), got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("entry[%d]=%+v want %+v", i, got[i], want[i])
+		}
+	}
+}
