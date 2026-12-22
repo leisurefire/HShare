@@ -17,4 +17,4 @@ func (d *Desktop) OpenServices() error { return errors.New("此功能仅适用�
 
 func decorateInbox(string) error { return nil }
 
-func nativeFrame(uintptr, uint32, uintptr, uintptr) (uintptr, bool) { return 0, false }
+func (d *Desktop) nativeFrame(uintptr, uint32, uintptr, uintptr) (uintptr, bool) { return 0, false }

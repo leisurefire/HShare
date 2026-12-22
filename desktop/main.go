@@ -399,6 +399,17 @@ func (d *Desktop) Send(target string, textMode bool, body string) (result error)
 	return err
 }
 
+func (d *Desktop) dropped(paths []string) {
+	if d.sending.Load() || len(paths) == 0 {
+		return
+	}
+	if err := d.add(paths); err != nil {
+		d.app.Event.Emit("problem", err.Error())
+	} else {
+		d.app.Event.Emit("files-added")
+	}
+}
+
 func main() {
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -435,7 +446,7 @@ func main() {
 	}
 	started := make(chan struct{})
 	app := application.New(application.Options{
-		Name: "HShare", Icon: icon, Windows: application.WindowsOptions{WndProcInterceptor: nativeFrame},
+		Name: "HShare", Icon: icon, Windows: application.WindowsOptions{WndProcInterceptor: d.nativeFrame},
 		Services: []application.Service{application.NewService(d), application.NewService(&d.alerts)},
 		Assets:   application.AssetOptions{Handler: application.BundledAssetFileServer(web)},
 		SingleInstance: &application.SingleInstanceOptions{UniqueID: "org.hshare.desktop", OnSecondInstanceLaunch: func(application.SecondInstanceData) {
@@ -449,14 +460,7 @@ func main() {
 	d.app = app
 	d.win = app.Window.NewWithOptions(mainWindowOptions())
 	d.win.OnWindowEvent(events.Common.WindowFilesDropped, func(e *application.WindowEvent) {
-		if d.sending.Load() {
-			return
-		}
-		if err := d.add(e.Context().DroppedFiles()); err != nil {
-			app.Event.Emit("problem", err.Error())
-		} else {
-			app.Event.Emit("files-added")
-		}
+		d.dropped(e.Context().DroppedFiles())
 	})
 	d.win.RegisterHook(events.Common.WindowClosing, func(e *application.WindowEvent) {
 		e.Cancel()

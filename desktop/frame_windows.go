@@ -1,6 +1,7 @@
 package main
 
 import (
+	"image"
 	"unsafe"
 
 	"github.com/wailsapp/wails/v3/pkg/w32"
@@ -10,12 +11,68 @@ import (
 var setFrameTheme = windows.NewLazySystemDLL("uxtheme.dll").NewProc("SetWindowThemeAttribute")
 var copyFrameCoordinate = windows.NewLazySystemDLL("kernel32.dll").NewProc("RtlMoveMemory")
 
+var gdi = windows.NewLazySystemDLL("gdi32.dll")
+var createRectRgn = gdi.NewProc("CreateRectRgn")
+var combineRgn = gdi.NewProc("CombineRgn")
+var setWindowRgn = windows.NewLazySystemDLL("user32.dll").NewProc("SetWindowRgn")
+
+const refreshCaption = w32.WM_APP + 0x3482
+
+// Leave a small margin around the 184 DIP .modes switch in style.css.
+func modeSwitchBounds(width, dpi int) image.Rectangle {
+	return image.Rect(width/2-94*dpi/96, 10*dpi/96, width/2+94*dpi/96, 54*dpi/96)
+}
+
+// A transparent WebView still owns mouse input. Restrict its child window to
+// the content below the caption and the two islands drawn by the frontend.
+// Keep the rest of the caption on the host HWND for native input and DWM.
+func clipWebView(hwnd uintptr, dpi int) {
+	r := w32.GetClientRect(hwnd)
+	width, height := int(r.Right), int(r.Bottom)
+	if width <= 0 || height <= 0 {
+		return
+	}
+	main := w32.GetWindowText(hwnd) == "HShare"
+	for child := w32.GetWindow(hwnd, w32.GW_CHILD); child != 0; child = w32.GetWindow(child, w32.GW_HWNDNEXT) {
+		if w32.GetClassName(child) != "Chrome_WidgetWin_0" {
+			continue
+		}
+		region, _, _ := createRectRgn.Call(0, uintptr(60*dpi/96), uintptr(width), uintptr(height))
+		if region == 0 {
+			return
+		}
+		include := func(rect image.Rectangle) bool {
+			part, _, _ := createRectRgn.Call(uintptr(rect.Min.X), uintptr(rect.Min.Y), uintptr(rect.Max.X), uintptr(rect.Max.Y))
+			if part == 0 {
+				return false
+			}
+			defer w32.DeleteObject(part)
+			const rgnOr = 2
+			ok, _, _ := combineRgn.Call(region, region, part, rgnOr)
+			return ok != 0
+		}
+		// .brand / panel h1, and the centred .modes switch (style.css).
+		ok := include(image.Rect(14*dpi/96, 8*dpi/96, 148*dpi/96, 56*dpi/96))
+		if main {
+			ok = ok && include(modeSwitchBounds(width, dpi))
+		}
+		if ok {
+			if applied, _, _ := setWindowRgn.Call(child, region, 1); applied != 0 {
+				return // Windows owns the region after success.
+			}
+		}
+		w32.DeleteObject(region)
+	}
+}
+
 // The WebView occupies the former caption. Windows still owns the caption
 // buttons, system menu, resize borders, drag, double-click and Snap Layouts.
 // The main window puts its mode switch in the centre of the drag region.
-func nativeFrame(hwnd uintptr, msg uint32, wp, lp uintptr) (uintptr, bool) {
+func (d *Desktop) nativeFrame(hwnd uintptr, msg uint32, wp, lp uintptr) (uintptr, bool) {
 	switch msg {
-	case w32.WM_CREATE, w32.WM_NCCALCSIZE, w32.WM_NCHITTEST, w32.WM_NCMOUSELEAVE, w32.WM_ACTIVATE, w32.WM_DPICHANGED:
+	case refreshCaption, w32.WM_PARENTNOTIFY, w32.WM_SIZE, w32.WM_SHOWWINDOW,
+		w32.WM_CREATE, w32.WM_NCCALCSIZE, w32.WM_NCHITTEST, w32.WM_NCMOUSEMOVE, w32.WM_NCMOUSELEAVE,
+		w32.WM_NCLBUTTONDOWN, w32.WM_NCLBUTTONUP, w32.WM_NCLBUTTONDBLCLK, w32.WM_ACTIVATE, w32.WM_DPICHANGED, w32.WM_DROPFILES:
 	default:
 		return 0, false
 	}
@@ -25,7 +82,19 @@ func nativeFrame(hwnd uintptr, msg uint32, wp, lp uintptr) (uintptr, bool) {
 	}
 	dpi := w32.GetDpiForWindow(hwnd)
 	switch msg {
+	case refreshCaption:
+		clipWebView(hwnd, int(dpi))
+		return 0, true
+	case w32.WM_PARENTNOTIFY, w32.WM_SIZE, w32.WM_SHOWWINDOW:
+		// Run after Wails has applied the new child bounds.
+		if msg != w32.WM_PARENTNOTIFY || uint16(wp) == w32.WM_CREATE {
+			w32.PostMessage(hwnd, refreshCaption, 0, 0)
+		}
 	case w32.WM_CREATE:
+		// Accept Explorer drops over the host as well as the WebView.
+		if w32.GetWindowText(hwnd) == "HShare" {
+			w32.DragAcceptFiles(hwnd, true)
+		}
 		// WTA_NONCLIENT: suppress the native title and icon only in the
 		// caption, leaving WM_GETTEXT and WM_GETICON intact for Alt+Tab.
 		const noDrawCaptionIcon = 1 | 2
@@ -54,8 +123,21 @@ func nativeFrame(hwnd uintptr, msg uint32, wp, lp uintptr) (uintptr, bool) {
 		if msg == w32.WM_DPICHANGED {
 			dpi = w32.UINT(wp & 0xffff)
 		}
+		w32.PostMessage(hwnd, refreshCaption, 0, 0)
 		_ = w32.ExtendFrameIntoClientAreaWithMargins(hwnd, w32.MARGINS{CyTopHeight: int32(40 * dpi / 96)})
-	case w32.WM_NCMOUSELEAVE:
+	case w32.WM_DROPFILES:
+		defer w32.DragFinish(wp)
+		if w32.GetWindowText(hwnd) == "HShare" {
+			_, count := w32.DragQueryFile(wp, 0xffffffff)
+			var paths []string
+			for i := uint(0); i < count; i++ {
+				path, _ := w32.DragQueryFile(wp, i)
+				paths = append(paths, path)
+			}
+			go d.dropped(paths)
+		}
+		return 0, true
+	case w32.WM_NCMOUSEMOVE, w32.WM_NCMOUSELEAVE, w32.WM_NCLBUTTONDOWN, w32.WM_NCLBUTTONUP, w32.WM_NCLBUTTONDBLCLK:
 		return w32.DwmDefWindowProc(hwnd, msg, wp, lp)
 	case w32.WM_NCHITTEST:
 		if hit, ok := w32.DwmDefWindowProc(hwnd, msg, wp, lp); ok && hit != w32.HTCLIENT && hit != w32.HTNOWHERE {
@@ -66,7 +148,7 @@ func nativeFrame(hwnd uintptr, msg uint32, wp, lp uintptr) (uintptr, bool) {
 			return 0, false
 		}
 		width := int(w32.GetClientRect(hwnd).Right)
-		if y >= 0 && y < int(40*dpi/96) {
+		if y >= 0 && y < int(60*dpi/96) {
 			if !w32.IsZoomed(hwnd) && y < int(5*dpi/96) {
 				if x < int(6*dpi/96) {
 					return w32.HTTOPLEFT, true
@@ -80,7 +162,7 @@ func nativeFrame(hwnd uintptr, msg uint32, wp, lp uintptr) (uintptr, bool) {
 				return hit, true
 			}
 			// Keep the centred 184 DIP mode switch interactive (see .modes).
-			if 2*x >= width-int(188*dpi/96) && 2*x <= width+int(188*dpi/96) && y >= int(10*dpi/96) && w32.GetWindowText(hwnd) == "HShare" {
+			if image.Pt(x, y).In(modeSwitchBounds(width, int(dpi))) && w32.GetWindowText(hwnd) == "HShare" {
 				return w32.HTCLIENT, true
 			}
 			if x >= 0 && x < width {
