@@ -345,7 +345,7 @@ impl Session {
         if self.disabled() {
             return Err(self
                 .ui()
-                .t("请先切回直连", "Switch to Wi-Fi Direct first.")
+                .t("请先切回 WLAN 直连", "Switch to Wi-Fi Direct first.")
                 .into());
         }
         if hidden {

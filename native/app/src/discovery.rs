@@ -180,19 +180,44 @@ fn parse(packet: &[u8], kind: u16, ip: &str) -> Option<Value> {
     let raw = payload(packet, "device_discover")?;
     let data: Value =
         serde_json::from_str(std::str::from_utf8(raw).ok()?.trim_matches('\0')).ok()?;
-    let id = s(&data, "deviceId");
+    // The older JSON decoder accepted case variations from vendor builds.
+    let get = |k: &str| {
+        data.as_object()?
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(k))
+            .map(|(_, v)| v)
+    };
+    let string = |k: &str| get(k).and_then(Value::as_str).unwrap_or_default().trim();
+    let id = string("deviceId");
     let obj = serde_json::from_str::<Value>(id).unwrap_or_default();
-    let uid = obj["UDID"].as_str().unwrap_or(id);
-    let mut summary = s(&data, "deviceHash").to_owned();
+    let uid = obj
+        .as_object()
+        .and_then(|o| o.iter().find(|(k, _)| k.eq_ignore_ascii_case("UDID")))
+        .and_then(|(_, v)| v.as_str())
+        .unwrap_or(id)
+        .trim_matches(['"', '{', '}', ' ', '\r', '\n', '\t']);
+    let mut summary = string("deviceHash").to_owned();
     if summary.is_empty() {
         summary = hash(uid)
     }
-    let service = s(&data, "serviceData");
-    let device_hash = field(s(&data, "extendServiceData"), "summary");
-    let name = s(&data, "devicename");
-    Some(
-        json!({"ip":ip,"port":field(service,"port").parse::<u16>().ok().filter(|v|*v>0).unwrap_or(16778),"udid":uid,"summary":summary,"nickname":name,"btname":name,"deviceType":if data["type"]==14{0}else{3},"dtcpPort":field(service,"dtcp").parse::<u16>().unwrap_or(0),"dfilePort":field(service,"dfile").parse::<u16>().unwrap_or(0),"deviceHash":if device_hash.len()==40{device_hash}else{""}}),
-    )
+    let service = string("serviceData");
+    let identity = field(string("extendServiceData"), "summary");
+    let valid = identity.len() == 40
+        && identity.bytes().all(|b| b.is_ascii_hexdigit())
+        && identity.bytes().any(|b| b != b'0');
+    let name = string("devicename");
+    let kind = match get("type").and_then(Value::as_u64) {
+        Some(14) => 0,
+        Some(17) => 5,
+        _ => 3,
+    };
+    Some(json!({
+        "ip":ip,"port":field(service,"port").parse::<u16>().ok().filter(|v|*v>0).unwrap_or(16778),
+        "udid":uid,"summary":summary,"nickname":name,"btname":name,"deviceType":kind,
+        "dtcpPort":field(service,"dtcp").parse::<u16>().unwrap_or(0),
+        "dfilePort":field(service,"dfile").parse::<u16>().unwrap_or(0),
+        "deviceHash":if valid { identity.to_ascii_uppercase() } else { String::new() }
+    }))
 }
 pub fn info(c: &Value) -> Value {
     json!({"magic":"HONORSHARE/1","protoVersion":2,"shareProto":"honorshare","summary":c["summary"],"btname":c["device"],"nickname":c["nickname"],"udid":c["udid"],"bleSummary":token(s(c,"summary")),"deviceType":c["type"],"port":c["tcp"],"udpPort":c["udp"],"dtcpPort":c["dtcp"],"dfilePort":c["dfile"]})
@@ -353,6 +378,62 @@ impl Discovery {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn phone(identity: &str, kind: u8) -> Value {
+        // v0.1.15 internal/proto/coapdisco_test.go uses this non-unique
+        // top-level deviceHash on a regular phone discovery packet.
+        let body = json!({"type":kind,"deviceId":"{\"udid\":\"AABBCC112233\"}",
+            "deviceName":"Example 的 Mate 60 P...", "deviceHash":"123456789012345678",
+            "serviceData":"port:45761,", "capabilityBitmap":[192],"bType":0,
+            "extendServiceData":format!("nbVer:9,summary:{identity},abl:31")});
+        parse(
+            &coap("device_discover", 1, 2, body.to_string().as_bytes()),
+            5684,
+            "192.0.2.1",
+        )
+        .unwrap()
+    }
+    #[test]
+    fn background_phone_is_not_a_second_desktop_destination() {
+        let c = Core::new(json!({"require_session":true}));
+        c.event(
+            "peer",
+            json!({"nickname":"1122334455AA","bleSummary":"1122334455AA",
+            "summary":"1122334455AA","bleAddr":"01","deviceType":0}),
+        );
+        for ty in [14, 17] {
+            c.event("peer", phone("", ty));
+            assert_eq!(c.peers().len(), 2);
+            assert_eq!(c.desktop_status()["Peers"].as_array().unwrap().len(), 1);
+            assert_eq!(c.desktop_status()["Peers"][0]["Key"], "ble:1122334455AA");
+            assert!(c.send("udid:AABBCC112233", &[], Some("test")).is_err());
+        }
+        let mut ready = phone("", 14);
+        ready["dtcpPort"] = json!(5000);
+        ready["dfilePort"] = json!(5001);
+        c.event("peer", ready);
+        assert_eq!(c.desktop_status()["Peers"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn matching_identity_enriches_ble_in_either_order() {
+        let hash = "a1".repeat(20);
+        let ble = json!({"nickname":"1122334455AA","bleSummary":"1122334455AA","deviceHash":hash,
+            "summary":"1122334455AA","bleAddr":"01","deviceType":0});
+        for frames in [
+            [phone(&hash, 14), ble.clone()],
+            [ble.clone(), phone(&hash, 14)],
+        ] {
+            let c = Core::new(json!({}));
+            for d in frames {
+                c.event("peer", d);
+            }
+            let p = c.desktop_status()["Peers"].clone();
+            assert_eq!(p.as_array().unwrap().len(), 1);
+            assert_eq!(p[0]["nickname"], "Example 的 Mate 60 P...");
+            assert_eq!(p[0]["Key"], "udid:AABBCC112233");
+            assert_eq!(p[0]["bleAddr"], "01");
+        }
+    }
     #[test]
     fn coap_both_forms_and_hex() {
         let c = json!({"nickname":"测试电脑","summary":"aabbccddeeff","udid":"abc","tcp":5454,"active":true});

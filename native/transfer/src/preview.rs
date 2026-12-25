@@ -153,6 +153,7 @@ mod tests {
     #[test]
     fn file_and_media_previews() {
         let file = File {
+            inline: None,
             path: Default::default(),
             name: "分享.png".into(),
             size: 206,

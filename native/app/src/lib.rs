@@ -106,6 +106,21 @@ impl Core {
             d.peers.list()
         }
     }
+    /// Take mode and destinations under one lock. A phone's background CoAP
+    /// announcements can enrich a later BLE match but are not a send target.
+    pub fn desktop_status(&self) -> Value {
+        let mut d = self.data.lock().unwrap();
+        let mut status = d.status.clone();
+        let peers = if d.cfg["wlan"] == true {
+            d.wlan_peers.clone()
+        } else {
+            let mut peers = d.peers.list();
+            peers.retain(|p| p["Waiting"] != true);
+            peers
+        };
+        status["Peers"] = Value::Array(peers);
+        self.with_activity(status)
+    }
     pub fn tasks(&self) -> Vec<Value> {
         self.data.lock().unwrap().tasks.clone()
     }
@@ -118,7 +133,9 @@ impl Core {
             .unwrap_or_else(|_| json!({"enabled":false}))
     }
     pub fn status(&self) -> Value {
-        let mut v = self.data.lock().unwrap().status.clone();
+        self.with_activity(self.data.lock().unwrap().status.clone())
+    }
+    fn with_activity(&self, mut v: Value) -> Value {
         v["Working"] = json!(self.working.load(Ordering::Acquire));
         v["Packing"] = json!(self.packing.load(Ordering::Acquire));
         v
@@ -305,7 +322,11 @@ impl Core {
                     }
                 }
                 "stage" => data.status["Stage"] = v.clone(),
-                "text" => data.status["Message"] = v.clone(),
+                "text" => {
+                    let sequence = data.status["MessageSequence"].as_u64().unwrap_or_default();
+                    data.status["MessageSequence"] = json!(sequence.wrapping_add(1));
+                    data.status["Message"] = v.clone();
+                }
                 "error" => data.status["Issue"] = v.clone(),
                 _ => {}
             }
@@ -420,10 +441,15 @@ impl Core {
         Ok(())
     }
     pub fn discover(&self) -> Result<()> {
-        self.rescan.store(true, Ordering::Release);
         if let Some(w) = self.wlan.lock().unwrap().as_ref() {
-            return w.discover();
+            return self.refresh_networks(w);
         }
+        self.data
+            .lock()
+            .unwrap()
+            .peers
+            .rescan(std::time::Instant::now());
+        self.rescan.store(true, Ordering::Release);
         self.radio()?.discover_now()
     }
     fn resolve(&self, target: &str) -> Result<Value> {
@@ -459,6 +485,13 @@ impl Core {
             "Device offline. Select another device.",
         ))
     }
+    fn destination(&self, target: &str) -> Result<Value> {
+        let peer = self.resolve(target)?;
+        if peer["Waiting"] == true {
+            return Err(self.tr("请等待蓝牙发现后再发送", "Wait for Bluetooth discovery."));
+        }
+        Ok(peer)
+    }
     pub fn send(
         self: &Arc<Self>,
         target: &str,
@@ -469,10 +502,7 @@ impl Core {
             .mode
             .try_lock()
             .map_err(|_| self.tr("已有发送任务正在进行", "A transfer is already in progress."))?;
-        let peer = self.resolve(target)?;
-        if peer["Waiting"] == true {
-            return Err(self.tr("请等待蓝牙发现后再发送", "Wait for Bluetooth discovery."));
-        }
+        let peer = self.destination(target)?;
         let wlan = self.config()["wlan"] == true;
         if text.is_some() && wlan {
             return Err(self.tr("同 WLAN 仅支持文件传输", "Same WLAN supports files only."));
@@ -491,7 +521,7 @@ impl Core {
         self.mark();
         let result = (|| {
             let prepared = if let Some(t) = text {
-                files::Prepared::text(t)
+                Ok(files::Prepared::text(t))
             } else {
                 files::Prepared::new(items)
             };
@@ -499,7 +529,7 @@ impl Core {
             self.mark();
             let prepared = prepared.map_err(|e| e.to_string())?;
             let files = &prepared.files;
-            let d = self.resolve(s(&peer, "Key"))?;
+            let d = self.destination(s(&peer, "Key"))?;
             let id = if wlan {
                 format!("hs:{}", upload_id())
             } else {
@@ -518,7 +548,13 @@ impl Core {
             }
             self.event("task", json!({"id":id,"done":total,"state":"done"}));
             if wlan && files.len() == 1 {
-                self.hash_file(&id, &files[0].path, total)
+                if items[0].directory {
+                    // The temporary ZIP is deleted when Prepared is dropped.
+                    self.hash_file(&id, &files[0].path, total)
+                } else {
+                    let (core, id, path) = (self.clone(), id.clone(), files[0].path.clone());
+                    std::thread::spawn(move || core.hash_file(&id, &path, total));
+                }
             }
             Ok(id)
         })();

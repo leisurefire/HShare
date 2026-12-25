@@ -58,22 +58,27 @@ impl Sender<'_> {
         let spec = &self.files[index];
         let start = seq as u64 * BLOCK as u64;
         let len = (spec.size - start).min(BLOCK as u64) as usize;
-        if self.current.as_ref().is_none_or(|(idx, _)| *idx != index) {
-            self.current = Some((index, fs::File::open(&spec.path)?));
-            self.base = 0;
-            self.window.clear();
-        }
-        if self.base > start || start + len as u64 > self.base + self.window.len() as u64 {
-            let (_, f) = self.current.as_mut().unwrap();
-            if self.base + self.window.len() as u64 != start {
-                f.seek(SeekFrom::Start(start))?;
+        let data = if let Some(bytes) = &spec.inline {
+            &bytes[start as usize..start as usize + len]
+        } else {
+            if self.current.as_ref().is_none_or(|(idx, _)| *idx != index) {
+                self.current = Some((index, fs::File::open(&spec.path)?));
+                self.base = 0;
+                self.window.clear();
             }
-            self.window
-                .resize((spec.size - start).min((256 * BLOCK) as u64) as usize, 0);
-            f.read_exact(&mut self.window)?;
-            self.base = start;
-        }
-        let off = (start - self.base) as usize;
+            if self.base > start || start + len as u64 > self.base + self.window.len() as u64 {
+                let (_, f) = self.current.as_mut().unwrap();
+                if self.base + self.window.len() as u64 != start {
+                    f.seek(SeekFrom::Start(start))?;
+                }
+                self.window
+                    .resize((spec.size - start).min((256 * BLOCK) as u64) as usize, 0);
+                f.read_exact(&mut self.window)?;
+                self.base = start;
+            }
+            let off = (start - self.base) as usize;
+            &self.window[off..off + len]
+        };
         let flags = if seq == last(spec.size) {
             3
         } else {
@@ -84,7 +89,7 @@ impl Sender<'_> {
         buf[6..8].copy_from_slice(&((6 + len) as u16).to_be_bytes());
         buf[8..10].copy_from_slice(&((index + 1) as u16).to_be_bytes());
         buf[10..14].copy_from_slice(&seq.to_be_bytes());
-        buf[14..14 + len].copy_from_slice(&self.window[off..off + len]);
+        buf[14..14 + len].copy_from_slice(data);
         self.socket.send(&buf[..14 + len])?;
         Ok(len)
     }
@@ -171,9 +176,15 @@ pub(crate) fn send(
     ensure!((1..=1024).contains(&files.len()), "invalid DFile count");
     let mut entries = Vec::new();
     for (i, spec) in files.iter().enumerate() {
-        let meta = fs::metadata(&spec.path)?;
+        let size = if let Some(data) = &spec.inline {
+            data.len() as u64
+        } else {
+            let meta = fs::metadata(&spec.path)?;
+            ensure!(meta.is_file(), "invalid file: {}", spec.name);
+            meta.len()
+        };
         ensure!(
-            meta.is_file() && meta.len() == spec.size && spec.size <= (1u64 << 32) * BLOCK as u64,
+            size == spec.size && spec.size <= (1u64 << 32) * BLOCK as u64,
             "invalid file size: {}",
             spec.name
         );

@@ -113,7 +113,7 @@
  </nav>
  <div class="panelbody">
   {#key page}
-   {#if model?.Issue&&page==='sharing'}<div class="warning"><b>{tr('最近一次异常')}</b><div class="reason">{model.Issue}</div><button onclick={()=>act('ClearIssue')}>{tr('清除记录')}</button></div>{/if}
+   {#if model?.Issue&&page==='sharing'}<div class="warning"><b>{tr('最近一次异常')}</b><div class="reason">{errorMessage(model.Issue)}</div><button onclick={()=>act('ClearIssue')}>{tr('清除记录')}</button></div>{/if}
   {#if page==='privacy'}
    <section class="group">
    <div class="choice">
@@ -206,7 +206,7 @@
    </section>
   {:else}
    <section class="group">
-   <p>{tr('发送时优先尝试局域网连接。直连可能临时开启热点或连接手机网络，期间 WLAN 可能短暂中断。')}</p>
+   <p>{tr('发送时优先尝试局域网连接。WLAN 直连可能临时开启热点或连接手机网络，期间 WLAN 可能短暂中断。')}</p>
    {#if conflict}
     <div class="warning"><b>{tr('其他服务可能正在使用手机分享')}</b>
      <p class="reason">{model?.Check.Conflicts.join('\n')}</p>
@@ -235,7 +235,7 @@
    {/if}
    <details>
     <summary>{tr('手机找不到电脑？')}</summary>
-    <p>{tr('两端开启 Wi-Fi 和蓝牙。解锁手机，打开分享面板并选择所有人可见。可尝试 Windows 兼容或自动选择，列表只显示与当前蓝牙适配器匹配的增强模式。')}</p>
+    <p>{tr('两端开启 WLAN 和蓝牙。解锁手机，打开分享面板并选择所有人可见。可尝试 Windows 兼容或自动选择，列表只显示与当前蓝牙适配器匹配的增强模式。')}</p>
     {#if !conflict}<p>{tr('未发现已知分享服务进程。')}{model?.Check.Trays?.length?tr('检测到管家组件，如仍有问题可从托盘退出管家。'):''}</p>{/if}
     {#if model?.Check.Warning}<p>{model.Check.Warning}</p>{/if}
     <button disabled={openingServices} onclick={openServices}>{openingServices?tr('正在打开…'):tr('打开 Windows 服务')}</button>
@@ -257,7 +257,7 @@
      {/each}
      {#if radio?.realtek_dll_available&&!radio?.realtek_available}<div>Realtek DLL · {tr('组件已安装，默认蓝牙未匹配')}</div>{/if}
      {#if radio?.realtek_dll_path}<div>{radio.realtek_dll_path}</div>{/if}
-     {#if radio?.intel_pie_available}<div>Intel Wi-Fi PIE · {tr('已检测到可选组件，直连时尝试优化 5 GHz 信道。')}</div><div>{radio.intel_pie_path||''}</div>{/if}
+     {#if radio?.intel_pie_available}<div>Intel Wi-Fi PIE · {tr('已检测到可选组件，WLAN 直连时尝试优化 5 GHz 信道。')}</div><div>{radio.intel_pie_path||''}</div>{/if}
      <div>{tr('自定义扫描响应')} · {radio?.slots?tr('已通过增强接口提交'):tr('系统接口未开放')}</div>
      {#if radio?.discovery_note}<div>{tr('选择记录')} · {radio.discovery_note}</div>{/if}
      {#if mode==="winrt-compat"}<div>{tr('附加广播启动结果')}</div>{/if}

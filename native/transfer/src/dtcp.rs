@@ -164,10 +164,17 @@ fn sender(
     let session = cmd.read(Duration::from_secs(15))?;
     ensure!(session.starts_with('-'), "DTCP missing session ID");
     let data = preview(&session)?;
+    let mut preview_ok = false;
     loop {
         let line = cmd.read(Duration::from_secs(75))?;
         match command(&line) {
-            "previewOK" => notify("preview"),
+            "previewOK" => {
+                preview_ok = true;
+                notify("preview");
+            }
+            "reject" | "rejectOK" => {
+                bail!("dtcp: receiver rejected transfer (previewOK={preview_ok})")
+            }
             "confirm" => {
                 notify("accepted");
                 break;

@@ -58,6 +58,7 @@ fn examples(dir: &Path) -> Vec<File> {
         )
         .unwrap();
         File {
+            inline: None,
             name: name.into(),
             size,
             path,
@@ -130,6 +131,32 @@ fn dtcp_and_dfile_direct() {
 }
 
 #[test]
+fn inline_text_over_dfile_needs_no_source_file() {
+    let dst = tempfile::tempdir().unwrap();
+    let (receiver, _) = host(dst.path(), 0, true);
+    let server = listen(receiver, 0, 0).unwrap();
+    let cmd = TcpStream::connect((LOCAL, server.dtcp_port())).unwrap();
+    let bytes = "中文 text".repeat(1024).into_bytes();
+    let file = File {
+        name: "1.txt".into(),
+        path: Default::default(),
+        size: bytes.len() as u64,
+        inline: Some(bytes.clone().into()),
+    };
+    send_lan(cmd, server.dfile_port(), &[file], |_, _| {}).unwrap();
+    assert_eq!(fs::read(dst.path().join("1.txt")).unwrap(), bytes);
+}
+
+#[test]
+fn reject_before_preview_is_distinct() {
+    let (cmd, mut peer) = pair();
+    peer.write_all(b"Huawei.DTCP.Version:700\n-12345\nreject\n")
+        .unwrap();
+    let err = send_lan(cmd, 1234, &[], |_, _| {}).unwrap_err();
+    assert!(err.contains("previewOK=false"), "{err}");
+}
+
+#[test]
 fn dtcp_preview_confirm_or_reject() {
     let src = tempfile::tempdir().unwrap();
     let files = examples(src.path());
@@ -157,7 +184,7 @@ fn dtcp_preview_confirm_or_reject() {
             inbound.unwrap();
             verify(dst.path(), &files);
         } else {
-            assert!(result.unwrap_err().contains("rejected"));
+            assert!(result.unwrap_err().contains("previewOK=true"));
             assert!(inbound.unwrap_err().contains("rejected"));
             assert_eq!(fs::read_dir(dst.path()).unwrap().count(), 0);
         }

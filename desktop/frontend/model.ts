@@ -1,4 +1,4 @@
-import {tr} from './i18n'
+import {locale,tr} from './i18n'
 export {call} from './runtime'
  type Peer={Key:string,Waiting:boolean,Uncertain:boolean,Local:string,bleSummary?:string,summary:string,nickname:string,deviceType:number,bleAddr?:string,ip?:string}
  type Task={id:string,direction:string,kind:string,peerName:string,files:string[],done:number,bytes:number,state:string,error?:string,started:string,sha256?:string,contentMatch?:boolean}
@@ -15,4 +15,16 @@ export {call} from './runtime'
  export function radioMode(radio?:Radio){
   return radio?.backend_used==='winrt'?(profiles[radio.adv_mode]||'winrt'):radio?.backend_used||''
  }
- export function errorMessage(e:unknown){return e instanceof Error?e.message:String(e)}
+ export function errorMessage(e:unknown){
+  const message=e instanceof Error?e.message:String(e)
+  if(message.includes('previewOK=false'))return tr('手机在确认预览前返回拒绝，可能没有弹窗。可尝试同 WLAN 分享。')
+  if(message.includes('previewOK=true')&&message.includes('rejected'))return tr('手机已确认预览，但未同意接收。请检查分享可见性或改用同 WLAN。')
+  if(message==='declined')return tr('接收端未同意此次传输。')
+  if(locale==='en')return message
+  if(/mobile hotspot already in use/i.test(message))return '移动热点正在使用中。请改用同 WLAN 分享，或关闭热点后重试 WLAN 直连。'
+  if(/wi[‑ -]?fi direct (startup |connection )?timed out/i.test(message))return 'WLAN 直连超时，请检查两端的 WLAN 和蓝牙。'
+  if(/wi[‑ -]?fi direct (stopped|aborted)/i.test(message))return 'WLAN 直连已停止。'
+  if(/wi[‑ -]?fi direct requires IPv4/i.test(message))return 'WLAN 直连需要 IPv4。'
+  if(/wi[‑ -]?fi direct|\bp2p\b/i.test(message))return 'WLAN 直连失败，请打开两端的 WLAN，关闭热点后重试。'
+  return message
+ }

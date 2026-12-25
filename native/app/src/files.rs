@@ -32,6 +32,7 @@ pub fn inspect(path: &Path, id: u64) -> io::Result<Selection> {
     }
     Ok(Selection {
         file: File {
+            inline: None,
             name,
             path,
             size: if m.is_dir() { 0 } else { m.len() },
@@ -86,15 +87,32 @@ impl Prepared {
             _staging: stage,
         })
     }
-    pub fn text(text: &str) -> io::Result<Self> {
-        let tmp = tempfile::Builder::new().prefix("hshare-text-").tempdir()?;
-        let path = tmp.path().join("1.txt");
-        fs::write(&path, text)?;
-        Ok(Self {
-            files: vec![inspect(&path, 0)?.file],
-            _staging: Some(tmp),
-        })
+    pub fn text(text: &str) -> Self {
+        Self {
+            files: vec![File {
+                name: "1.txt".into(),
+                path: PathBuf::new(),
+                inline: Some(text.as_bytes().into()),
+                size: text.len() as u64,
+            }],
+            _staging: None,
+        }
     }
+}
+
+fn options(meta: &fs::Metadata) -> io::Result<SimpleFileOptions> {
+    use chrono::{Datelike, Local, Timelike};
+    let t: chrono::DateTime<Local> = meta.modified()?.into();
+    let stamp = zip::DateTime::from_date_and_time(
+        t.year().clamp(1980, 2107) as u16,
+        t.month() as u8,
+        t.day() as u8,
+        t.hour() as u8,
+        t.minute() as u8,
+        t.second() as u8,
+    )
+    .unwrap_or_default();
+    Ok(SimpleFileOptions::default().last_modified_time(stamp))
 }
 
 fn pack(root: &Path, dest: &Path) -> io::Result<()> {
@@ -120,7 +138,7 @@ fn pack(root: &Path, dest: &Path) -> io::Result<()> {
             .ok_or_else(|| io::Error::other("Invalid ZIP path"))?
             .replace('\\', "/");
         if item.directory {
-            zip.add_directory(rel, SimpleFileOptions::default())?;
+            zip.add_directory(rel, options(&fs::symlink_metadata(path)?)?)?;
             continue;
         }
         // Open the entry itself. Never follow a junction or symbolic link inserted during traversal.
@@ -132,7 +150,7 @@ fn pack(root: &Path, dest: &Path) -> io::Result<()> {
         if meta.file_attributes() & 0x400 != 0 || !meta.is_file() {
             return Err(io::Error::other("File replaced"));
         }
-        let opts = SimpleFileOptions::default()
+        let opts = options(&meta)?
             .large_file(meta.len() >= u32::MAX as u64)
             .compression_method(zip::CompressionMethod::Deflated);
         zip.start_file(rel, opts)?;
@@ -166,7 +184,11 @@ mod tests {
         let ready = Prepared::new(&paths).unwrap();
         assert_eq!(ready.files[0].name, "照片 (1).zip");
         let path = ready.files[0].path.clone();
-        let archive = zip::ZipArchive::new(fs::File::open(&path).unwrap()).unwrap();
+        let mut archive = zip::ZipArchive::new(fs::File::open(&path).unwrap()).unwrap();
+        for name in ["照片/空目录/", "照片/hello.txt"] {
+            let stamp = archive.by_name(name).unwrap().last_modified().unwrap();
+            assert!(stamp.year() > 1980);
+        }
         assert!(archive.file_names().any(|n| n == "照片/空目录/"));
         assert!(archive.file_names().any(|n| n == "照片/hello.txt"));
         drop(archive);

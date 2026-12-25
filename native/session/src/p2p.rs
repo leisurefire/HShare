@@ -149,7 +149,7 @@ impl Group<'_> {
     fn stage(&self, ui: Ui) -> &'static str {
         match self.owner.as_ref() {
             None => ui.t(
-                "已连接手机的直连网络",
+                "已连接手机的 WLAN 直连网络",
                 "Connected to the phone’s Wi-Fi Direct network",
             ),
             Some(p) if p.transport == "hotspot" => ui.t(
@@ -524,6 +524,7 @@ mod tests {
         fs::write(&file, &content)?;
         let size = content.len() as u64;
         let source = File {
+            inline: None,
             path: file,
             size,
             name: "测试.txt".into(),

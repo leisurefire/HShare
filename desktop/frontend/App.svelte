@@ -181,7 +181,7 @@
      <span class="badge" class:received={t.direction==='recv'}><Icon k={t.direction==='recv'?'down':'up'} w={17}/></span>
      <span class="detail"><b title={t.files?.join(separator)}>{t.kind==='text'?tr('文字消息'):t.files?.join(separator)||tr('文件')}</b>
       <small>{t.direction==='recv'?tr('来自'):tr('发给')} {t.peerName} · {new Date(t.started).toLocaleTimeString(locale,{hour:'2-digit',minute:'2-digit'})}{t.bytes?' · '+size(t.bytes):''}</small>
-      {#if t.error}<small class="bad" title={t.error}>{t.error}</small>{/if}
+      {#if t.error}<small class="bad" title={errorMessage(t.error)}>{errorMessage(t.error)}</small>{/if}
       {#if t.sha256}<small class:ok={t.contentMatch} title={t.sha256} style="user-select:text">{t.contentMatch?tr('收发文件 SHA-256 一致'):'SHA-256'} · {t.sha256.slice(0,16)}…</small>{/if}
      </span>
      {#if t.state==='running' && t.bytes>0}
@@ -211,5 +211,5 @@
 {/if}
 {/if}
 {#if problem||notice||model?.Failure}
- <div class="toast" role="status">{problem||notice||model?.Failure}<button class="flat square" aria-label={tr('关闭提示')} onclick={()=>{problem='';notice='';if(model)model.Failure=''}}><Icon k="x"/></button></div>
+ <div class="toast" role="status">{problem||notice||errorMessage(model?.Failure||'')}<button class="flat square" aria-label={tr('关闭提示')} onclick={()=>{problem='';notice='';if(model)model.Failure=''}}><Icon k="x"/></button></div>
 {/if}

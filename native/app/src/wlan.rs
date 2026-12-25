@@ -63,10 +63,7 @@ impl Network {
             if let Some(reply) = out.lock().unwrap().take() {
                 let _ = reply.send(Err("WLAN stopped".into()));
             }
-            let mut d = core.data.lock().unwrap();
-            d.status["LANFailed"] = json!(true);
-            d.wlan_peers.clear();
-            core.mark()
+            core.network_closed()
         });
         Ok(Self {
             tx: Some(tx),
@@ -82,7 +79,8 @@ impl Network {
             .try_send(v)
             .map_err(|e| e.to_string())
     }
-    pub(super) fn discover(&self) -> Result<()> {
+    pub(super) fn discover(&self, networks: Vec<Value>) -> Result<()> {
+        self.command(json!({"do":"networks","nets":networks}))?;
         self.command(json!({"do":"config","values":{"discoverable":true}}))?;
         self.command(json!({"do":"look","on":true}))
     }
@@ -100,11 +98,59 @@ impl Drop for Network {
 }
 
 impl Core {
+    pub(super) fn refresh_networks(&self, network: &Network) -> Result<()> {
+        let names: Vec<String> = serde_json::from_value(self.status()["LANAdapters"].clone())
+            .map_err(|e| e.to_string())?;
+        network.discover(selected(&names))
+    }
+    fn network_closed(&self) {
+        let interrupted = {
+            let mut d = self.data.lock().unwrap();
+            d.status["LANFailed"] = json!(true);
+            d.wlan_peers.clear();
+            d.tasks
+                .iter()
+                .filter(|t| {
+                    s(t, "id").starts_with("hr:")
+                        && matches!(s(t, "state"), "pending" | "accepted" | "running")
+                })
+                .map(|t| t["id"].clone())
+                .collect::<Vec<_>>()
+        };
+        for id in interrupted {
+            let error = self.tr("同 WLAN 连接已断开", "Same WLAN disconnected.");
+            self.event("task", json!({"id":id,"state":"error","error":error}));
+        }
+        self.mark()
+    }
     pub fn set_networks(self: &Arc<Self>, names: Vec<String>) -> Result<()> {
         let _guard = self.mode.try_lock().map_err(|_| "Busy")?;
+        self.apply_networks(names, false)
+    }
+    // A profile change must replace the old worker even while its adapters
+    // are offline. The reader will resume on the same selection on reconnect.
+    pub fn restart_networks(self: &Arc<Self>) -> Result<()> {
+        let _guard = self.mode.try_lock().map_err(|_| "Busy")?;
+        let names = serde_json::from_value(self.status()["LANAdapters"].clone())
+            .map_err(|e| e.to_string())?;
+        self.apply_networks(names, true)
+    }
+    fn apply_networks(self: &Arc<Self>, names: Vec<String>, restart: bool) -> Result<()> {
         let cfg = self.config();
+        if !names.is_empty() && cfg["hidden"] == true {
+            return Err(self.tr("请先开启所有人可发现，同 WLAN 分享会公开设备名称",
+                "Allow everyone to discover this PC first. Same WLAN sharing makes its name visible."));
+        }
+        if names.len() > 16
+            || names
+                .iter()
+                .enumerate()
+                .any(|(i, n)| n.trim().is_empty() || names[..i].contains(n))
+        {
+            return Err(self.tr("请重新选择网卡", "Select the adapters again."));
+        }
         let networks = selected(&names);
-        if names.len() != networks.len() || names.len() > 16 {
+        if !restart && names.len() != networks.len() {
             return Err(self.tr(
                 "所选网络已断开，请刷新网卡列表",
                 "Network disconnected. Refresh the adapter list.",
@@ -143,8 +189,7 @@ impl Core {
         self.mark();
         if !names.is_empty() {
             let result = Network::start(self, names).and_then(|n| {
-                n.command(json!({"do":"networks","nets":networks}))?;
-                n.discover()?;
+                n.discover(networks)?;
                 *self.wlan.lock().unwrap() = Some(n);
                 Ok(())
             });
@@ -244,7 +289,14 @@ impl Core {
                 });
             }
             "incoming" => self.event("task", json!({"id":id,"state":"running","done":e["done"]})),
-            "lost" => self.event("task", json!({"id":id,"state":"error","error":e["reason"]})),
+            "lost" => {
+                let reason = self.network_error(s(&e, "reason"));
+                if self.tasks().iter().any(|t| t["id"] == id) {
+                    self.event("task", json!({"id":id,"state":"error","error":reason}));
+                } else {
+                    self.event("error", json!(reason));
+                }
+            }
             "stored" => {
                 let Some(task) = self.tasks().into_iter().find(|t| t["id"] == id) else {
                     return;
@@ -299,7 +351,7 @@ impl Core {
                         Ok(())
                     }
                     "declined" => Err("declined".into()),
-                    "failed" => Err(s(&e, "reason").to_owned()),
+                    "failed" => Err(self.network_error(s(&e, "reason"))),
                     _ => Err("Unexpected transfer result".into()),
                 };
                 if let Some(reply) = out.lock().unwrap().take() {
@@ -310,6 +362,23 @@ impl Core {
             _ => {}
         }
         self.mark()
+    }
+    fn network_error(&self, reason: &str) -> String {
+        match reason {
+            "busy" => self.tr(
+                "局域网已有传输任务",
+                "Another WLAN transfer is in progress.",
+            ),
+            "peer_gone" => self.tr("设备已离线，请重新搜索", "Device offline. Scan again."),
+            "cancelled" => self.tr(
+                "传输已取消或确认超时",
+                "Transfer cancelled or confirmation timed out.",
+            ),
+            _ => format!(
+                "{} · {reason:.200}",
+                self.tr("局域网分享失败", "WLAN sharing failed")
+            ),
+        }
     }
     pub(super) fn send_wlan(&self, id: &str, d: &Value, files: &[File]) -> Result<()> {
         let (tx, rx) = mpsc::channel();
@@ -365,6 +434,43 @@ impl Core {
 mod tests {
     use super::*;
     #[test]
+    fn hidden_or_invalid_selection_never_starts_advertising() {
+        let c = Core::new(json!({"hidden":true,"english":true}));
+        assert!(c
+            .set_networks(vec!["WLAN".into()])
+            .unwrap_err()
+            .contains("discover"));
+        c.set("hidden", json!(false));
+        for names in [vec!["WLAN".into(), "WLAN".into()], vec!["".into()]] {
+            assert!(c.set_networks(names).unwrap_err().contains("Select"));
+        }
+        assert_eq!(c.config()["wlan"], false);
+        assert!(c.wlan.lock().unwrap().is_none());
+    }
+    #[test]
+    fn wlan_ignores_late_ble_and_removes_lost_peers_and_offers() {
+        let c = Core::new(json!({"wlan":true}));
+        let out = Reply::default();
+        let (tx, _) = commands::channel(1);
+        let notify = |e| c.network_event(e, &out, &tx.downgrade());
+        c.event("peer", json!({"summary":"ble","bleAddr":"01"}));
+        notify(
+            json!({"event":"peer","id":"hw:1","model":"Huawei phone","name":"Phone","uncertain":true}),
+        );
+        let peers = c.desktop_status()["Peers"].clone();
+        assert_eq!(peers.as_array().unwrap().len(), 1);
+        assert_eq!(peers[0]["Uncertain"], true);
+        notify(json!({"event":"peer_gone","id":"hw:1"}));
+        assert!(c.peers().is_empty());
+        notify(json!({"event":"lost","id":"hr:early","reason":"peer_gone"}));
+        assert!(c.tasks().is_empty());
+        c.event("task", json!({"id":"hr:1","state":"running"}));
+        c.network_closed();
+        assert_eq!(c.tasks()[0]["state"], "error");
+        c.set("wlan", json!(false));
+        assert!(c.peers().is_empty());
+    }
+    #[test]
     fn switch_releases_udp_and_keeps_pc_listener() {
         // No adapters selected: open the actual LAN engine without advertising.
         let home = tempfile::tempdir().unwrap();
@@ -388,5 +494,20 @@ mod tests {
             assert!(!c.config()["wlan"].as_bool().unwrap());
         }
         c.shutdown();
+        // A profile edit while the selected adapter is unplugged replaces
+        // the worker without falling back to advertising on other adapters.
+        let offline = Core::new(
+            json!({"folder":home.path().join("inbox"),"cache":home.path(),
+            "device":"PC","nickname":"PC","wlan":true,"ble":false}),
+        );
+        offline.data.lock().unwrap().status["LANAdapters"] = json!(["test-disconnected-adapter"]);
+        offline.restart_networks().unwrap();
+        let updated = home.path().join("updated");
+        offline.set_profile("New", "New", &updated);
+        offline.restart_networks().unwrap();
+        assert!(updated.is_dir());
+        assert_eq!(offline.status()["LANName"], "New");
+        assert_eq!(offline.status()["LANWaiting"], true);
+        offline.shutdown();
     }
 }

@@ -1,5 +1,12 @@
 # HShare release notes
 
+## HShare desktop 0.2.1 (migration build)
+
+- Wi-Fi Direct keeps background phone announcements out of the destination list until a usable route is present. Matching identities can still supply a name. Manual searches recheck old routes in both modes.
+- Same WLAN still accepts replies from idle phones. Hidden PCs cannot start advertising through a stale settings window. Reconnecting uses the updated inbox and PC name.
+- Restored the tray's auto-accept indicator, repeated text notifications, ZIP modification times and distinct rejection messages before and after preview confirmation. Outgoing text stays in memory.
+- Chinese UI uses “WLAN 直连”. English UI keeps “Wi-Fi Direct”.
+
 ## HShare desktop 0.2.0 (migration build)
 
 - The Windows desktop and CLI now use a shared Rust implementation. Tauri 2 hosts the Svelte interface. The desktop executable includes WinRT and the Same WLAN engine.

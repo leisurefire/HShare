@@ -177,6 +177,7 @@ struct Seen {
     selection: String,
     last: Instant,
     expiry: Duration,
+    confirm_by: Option<Instant>,
 }
 impl Seen {
     fn new(peer: Peer, net: Net, now: Instant) -> Self {
@@ -186,10 +187,16 @@ impl Seen {
             selection: format!("hw:{}", Uuid::new_v4().simple()),
             last: now,
             expiry: Duration::from_secs(20),
+            confirm_by: None,
         }
     }
     fn fresh(&self, now: Instant) -> bool {
-        now.duration_since(self.last) < self.expiry
+        now.duration_since(self.last) < self.expiry && self.confirm_by.is_none_or(|t| now < t)
+    }
+    fn rescan(&mut self, now: Instant) {
+        // Allow the immediate burst and the next four-second query to land.
+        // Further clicks must not keep a vanished endpoint alive.
+        self.confirm_by.get_or_insert(now + Duration::from_secs(6));
     }
     fn observe(&mut self, peer: Peer, net: Net, now: Instant) -> bool {
         // UDIDs are advertised in the clear. Never carry a pending selection
@@ -207,6 +214,7 @@ impl Seen {
             self.expiry = (gap * 4).clamp(Duration::from_secs(6), Duration::from_secs(20));
         }
         self.last = now;
+        self.confirm_by = None;
         let changed = self.peer != peer;
         self.peer = peer;
         changed
@@ -283,10 +291,16 @@ pub async fn run(
                 }
                 "config"=>{visible=cmd["values"]["discoverable"]==true;ticks=0;timer.reset_immediately();}
                 "look"=>{
+                    let rescan=looking && cmd["on"]==true;
                     looking=cmd["on"]==true;
-                    for s in peers.values(){
-                        if looking {s.show(&events)} else {events.emit("peer_gone",json!({"id":s.selection}));}
-                    }
+                    let now=Instant::now();
+                    peers.retain(|_,s|{
+                        let fresh=s.fresh(now);
+                        if !fresh || !looking {events.emit("peer_gone",json!({"id":s.selection}));}
+                        else if rescan {s.rescan(now);}
+                        else {s.show(&events);}
+                        fresh
+                    });
                     ticks=0;
                     timer.reset_immediately();
                 }
@@ -403,6 +417,26 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn manual_search_needs_a_fresh_response_and_keeps_a_live_selection() {
+        let net = Net {
+            address: Ipv4Addr::new(192, 168, 1, 1),
+            prefix: 24,
+        };
+        let ip = Ipv4Addr::new(192, 168, 1, 4);
+        let data = discovery::advertise(ip, 38790, "ABCDEF123456", "Phone", true);
+        let mut peer = discovery::parse(&data, ip, &net).unwrap().peer;
+        peer.offers_share = false;
+        let now = Instant::now();
+        let mut s = Seen::new(peer.clone(), net, now);
+        let key = s.selection.clone();
+        s.rescan(now);
+        s.rescan(now + Duration::from_secs(2));
+        assert!(!s.fresh(now + Duration::from_secs(6)));
+        assert!(!s.observe(peer, net, now + Duration::from_secs(3)));
+        assert!(s.fresh(now + Duration::from_secs(7)));
+        assert_eq!(key, s.selection);
+    }
     #[test]
     fn changes_in_readiness_keep_selection_but_a_new_destination_does_not() {
         let net = Net {

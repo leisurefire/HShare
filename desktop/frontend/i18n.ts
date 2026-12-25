@@ -7,6 +7,9 @@ export const separator=chinese?'、':', '
 document.documentElement.lang=locale
 
 const english={
+  "手机在确认预览前返回拒绝，可能没有弹窗。可尝试同 WLAN 分享。": "The phone declined before confirming the preview. It may not have shown a prompt. Try the same WLAN.",
+  "手机已确认预览，但未同意接收。请检查分享可见性或改用同 WLAN。": "The phone confirmed the preview but did not accept. Check visibility or use the same WLAN.",
+  "接收端未同意此次传输。": "The recipient did not accept this transfer.",
   "全屏时不抢占焦点": "Keep full-screen apps in focus",
   "其他应用全屏时只发系统通知。其余时间，收到分享请求会恢复主窗口并置前。": "Requests bring HShare to the front unless another app is full screen. In that case, you get a notification.",
   "即使其他应用全屏，收到分享请求也会将主窗口置前。": "Requests bring HShare to the front even when another app is full screen.",
@@ -176,15 +179,15 @@ const english={
   "系统未能广播全部数据，手机可能无法识别电脑。": "Windows could not advertise all data. Your phone may not detect this PC.",
   "未启动附加广播，当前仅使用基础广播和局域网发现。": "Only basic advertising and local network discovery are active.",
   "手机找不到电脑？": "Can’t find this PC on your phone?",
-  "两端开启 Wi-Fi 和蓝牙。解锁手机，打开分享面板并选择所有人可见。可尝试 Windows 兼容或自动选择，列表只显示与当前蓝牙适配器匹配的增强模式。": "Turn on Wi-Fi and Bluetooth on both devices. Unlock your phone, open the share panel and select Everyone. Try Windows compatibility or Automatic. Only matching enhanced modes appear in the list.",
+  "两端开启 WLAN 和蓝牙。解锁手机，打开分享面板并选择所有人可见。可尝试 Windows 兼容或自动选择，列表只显示与当前蓝牙适配器匹配的增强模式。": "Turn on Wi-Fi and Bluetooth on both devices. Unlock your phone, open the share panel and select Everyone. Try Windows compatibility or Automatic. Only matching enhanced modes appear in the list.",
   "检测到管家组件，如仍有问题可从托盘退出管家。": " PC Manager is running. Try quitting it from the system tray.",
   "诊断信息": "Diagnostics",
-  "发送时优先尝试局域网连接。直连可能临时开启热点或连接手机网络，期间 WLAN 可能短暂中断。": "HShare tries the local network first when sending. Starting a hotspot or joining your phone’s network may briefly interrupt Wi-Fi.",
+  "发送时优先尝试局域网连接。WLAN 直连可能临时开启热点或连接手机网络，期间 WLAN 可能短暂中断。": "HShare tries the local network first when sending. Starting a hotspot or joining your phone’s network may briefly interrupt Wi-Fi.",
   "已启用": "Active",
   "当前广播": "Active mode",
   "已检测到，启动时验证": "Detected. Support is checked at startup.",
   "未检测到与当前蓝牙适配器匹配的增强接口。": "No enhanced interface detected for this Bluetooth adapter.",
-  "已检测到可选组件，直连时尝试优化 5 GHz 信道。": "Optional component detected. Wi-Fi Direct can try to optimize the 5 GHz channel.",
+  "已检测到可选组件，WLAN 直连时尝试优化 5 GHz 信道。": "Optional component detected. Wi-Fi Direct can try to optimize the 5 GHz channel.",
   "未识别默认设备": "Default adapter unknown",
   "已注册 · 驱动广播": "Registered · Driver advertising",
   "未就绪": "Not ready",

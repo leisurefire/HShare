@@ -165,6 +165,13 @@ impl Drop for Alerts {
 }
 
 pub fn status(m: &Value) -> String {
+    let mut label = activity(m);
+    if m["AlwaysAllow"] == true {
+        label.push_str(tr(" · 始终允许接收", " · Auto-accept on"));
+    }
+    label
+}
+fn activity(m: &Value) -> String {
     if m["Failure"] != "" {
         return tr("启动失败", "Startup failed").into();
     }
@@ -237,6 +244,20 @@ pub fn status(m: &Value) -> String {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn auto_accept_is_visible_in_all_tray_states() {
+        for mut m in [
+            serde_json::json!({}),
+            serde_json::json!({"Ready":true,"Failure":"","LAN":"WLAN"}),
+        ] {
+            let label = super::status(&m);
+            m["AlwaysAllow"] = serde_json::json!(true);
+            assert_eq!(
+                super::status(&m),
+                label + super::tr(" · 始终允许接收", " · Auto-accept on")
+            );
+        }
+    }
     #[test]
     fn untrusted_device_name() {
         assert_eq!(super::xml_name("\u{202e}<ab&c>\n"), "&lt;ab&amp;c&gt;")

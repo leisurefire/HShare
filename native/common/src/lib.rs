@@ -14,6 +14,8 @@ pub struct Host {
 #[derive(Clone, Debug)]
 pub struct File {
     pub path: PathBuf,
+    /// Text travels as a virtual 1.txt on DFile. It never needs a disk copy.
+    pub inline: Option<Arc<[u8]>>,
     pub name: String,
     pub size: u64,
 }

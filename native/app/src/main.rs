@@ -126,7 +126,7 @@ impl Desktop {
         self.core.mark()
     }
     fn snapshot(&self) -> Value {
-        let mut m = self.core.status();
+        let mut m = self.core.desktop_status();
         let c = self.core.config();
         let p = self.profile.lock().unwrap().clone();
         let radio = self.core.radio_info();
@@ -136,7 +136,7 @@ impl Desktop {
             "AlwaysAllow":c["auto_accept"],"RespectFullscreen":self.respect.load(Ordering::Acquire),"Invisible":c["hidden"],
             "Preference":c["choice"],"Check":*self.check.lock().unwrap(),"Radio":radio,"Bluetooth":radio["enabled"]==true,
             "Ready":self.ready.load(Ordering::Acquire),"Failure":*self.failure.lock().unwrap(),"Mica":shell::mica(),
-            "Peers":self.core.peers(),"Tasks":self.core.tasks(),"Files":files,"Requests":requests});
+            "Tasks":self.core.tasks(),"Files":files,"Requests":requests});
         if let Value::Object(fields) = state {
             m.as_object_mut().unwrap().extend(fields);
         }
@@ -173,9 +173,17 @@ impl Desktop {
         *self.profile.lock().unwrap() = p.clone();
         if cfg["wlan"] == true {
             if old.device != p.device || old.folder != p.folder {
-                let adapters = serde_json::from_value(self.core.status()["LANAdapters"].clone())
-                    .map_err(err)?;
-                self.core.set_networks(adapters)?
+                if let Err(reason) = self.core.restart_networks() {
+                    // A new offer may have arrived during the profile write.
+                    // Keep the saved inbox aligned with the still-active worker.
+                    if self.core.config()["wlan"] == true {
+                        self.core
+                            .set_profile(old.nickname(), &old.device, &old.folder);
+                        *self.profile.lock().unwrap() = old.clone();
+                        old.save(&self.dir)?;
+                    }
+                    return Err(reason);
+                }
             }
         } else if cfg["hidden"] != true
             && (old.device != p.device || old.nickname() != p.nickname())
@@ -531,7 +539,7 @@ fn tray(app: &AppHandle) -> tauri::Result<tauri::menu::MenuItem<tauri::Wry>> {
 fn updates(app: AppHandle, d: Arc<Desktop>, line: tauri::menu::MenuItem<tauri::Wry>) {
     let mut alerts = alerts::Alerts::default();
     let mut last = String::new();
-    let mut text = String::new();
+    let mut message_sequence = 0;
     while !d.quit.load(Ordering::Acquire) {
         thread::sleep(Duration::from_millis(80));
         if !d.core.dirty.swap(false, Ordering::AcqRel) {
@@ -539,9 +547,10 @@ fn updates(app: AppHandle, d: Arc<Desktop>, line: tauri::menu::MenuItem<tauri::W
         }
         alerts.sync(&app, &d);
         let m = d.snapshot();
-        if m["Message"] != text {
-            text = s(&m, "Message").to_owned();
-            if !text.is_empty()
+        let sequence = m["MessageSequence"].as_u64().unwrap_or_default();
+        if sequence != message_sequence {
+            message_sequence = sequence;
+            if !s(&m, "Message").is_empty()
                 && d.hidden.load(Ordering::Acquire)
                 && (!d.respect.load(Ordering::Acquire) || !shell::fullscreen())
             {
@@ -618,6 +627,8 @@ fn test_webview() {
         .setup(|app|{
             let d=Arc::new(Desktop::new());
             d.ready.store(true,Ordering::Release);
+            d.core.event("peer",json!({"ip":"192.0.2.1","udid":"test","deviceType":0,"nickname":"Background phone","summary":"coap"}));
+            d.core.event("peer",json!({"bleAddr":"01","deviceType":0,"nickname":"1122334455AA","summary":"1122334455AA","bleSummary":"1122334455AA"}));
             app.manage(d);
             let _window=create_window(app.handle(),"",false)?;
             let handle=app.handle().clone();
@@ -633,6 +644,7 @@ fn test_webview() {
                             const m=await call('Snapshot');
                             if(!m.Name||!m.Ready||m.AlwaysAllow||m.Invisible||!m.RespectFullscreen||m.Requests.length)throw Error('Invalid snapshot');
                             if(document.querySelector('.detail b').innerText!==m.Name)throw Error('Name mismatch');
+                            if(m.Peers.length!==1||document.querySelectorAll('.device').length!==1||document.body.innerText.includes('Background phone'))throw Error('Unexpected discovery row');
                             document.querySelector('.modes button:last-child').click();
                             await new Promise(r=>setTimeout(r,40));
                             if(!document.querySelector('textarea'))throw Error('Mode switch');
