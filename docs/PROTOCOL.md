@@ -174,18 +174,35 @@ PC    -> Phone:  -<randomSessionDigits>\n
    (Phone opens DTCP:Data TCP socket, sends preview; PC replies 0x00000000 header image)
 PC    -> Phone:  previewOK\n
    (minimum 500 ms pacing gap before confirm so HarmonyOS SendSession enters WAIT_FOR_CONFIRM)
+PC    -> Phone:  commonCmd#dfilePort:<port>\n  (optional, for a different UDP port)
 PC    -> Phone:  confirm\n
 Phone -> PC:     dfileCreateSocketServerReq\n
 PC    -> Phone:  DfileStartServerOk\n
-   (DFile UDP 63127 transfers file payload)
+   (DFile UDP transfers file payload on the announced port or 63127 by default)
+Phone -> PC:     DfileBatchFinishOk\n  (optional batch boundary, session stays open)
 Phone -> PC:     DfileFinishOk\n
+PC    -> Phone:  finish\n
+Phone -> PC:     finishOK\n  (optional for peers that close immediately)
 ```
 
 Additional control lines:
 - `KeepAlive` → `KeepAliveACK` (handled both during user-confirmation waits and during long file transfers).
-- `cancel` → `cancelACK` (sender cancellation; receiver immediately resets partial DFile session state).
-- `reject` / `rejectOK` (receiver refusal).
-- `notEnoughSpace`, `DfileBatchFinishOk`, `DfilePercent#<0..100>`.
+- `cancel` → `cancelOK` → `cancelACK`. A direct `cancelACK` also ends a cancellation. Stop sending data on cancellation, even during SETTING or a selective retry.
+- `reject` → `rejectOK` (receiver refusal), `notEnoughSpace` → `spaceOK` (receiver storage check).
+- `DfilePercent#<0..100>` reports progress. It cannot substitute for validation of the files saved against the preview.
+
+HShare advertises PC version 700. The peer version is the first numeric field after `Huawei.DTCP.Version:`. Later colon-separated capabilities are tolerated and do not enable USB or DFTP. A valid in-session `commonCmd#dfilePort:<port>` updates the destination port for the TCP peer's IP. The PC receiver binds after acceptance and can advertise an ephemeral port when the configured port is occupied. The sender also tolerates numeric suffixes on `DfileStartServerOk` and a separate `dfilePort` line as compatibility inputs.
+
+#### Evidence and scope
+
+The following observations come from static inspection of the Windows components. Addresses are image-relative and fingerprints are the first 16 hexadecimal characters of SHA-256. The [scripted peer tests](../native/transfer/tests/network.rs) check the Rust traffic on loopback. They do not run vendor software.
+
+| Component | Evidence | Scope |
+| --- | --- | --- |
+| HONOR TrustCircle `Dtcp.dll` · `BD723EC37BAB681F` | `OnMsgRecvConfirm` at `0x966C0`, `GetDfilePort` at `0xAB0E0`, `HandleCmd` at `0xB2EC0` | The conditional port announcement combines `commonCmd`, `#`, `dfilePort`, `:` and a decimal port before confirmation. |
+| HONOR PC Manager `Dtcp.dll` · `931C707A946D2BE0` | Confirmation at `0x94750`, port parsing at `0xA2500` | Matches the TrustCircle field separators and order. |
+| HONOR TrustCircle, same image | `CheckPeerProtocolVersion` at `0xD0240`, batch handler at `0x85EE0`, sender handlers at `0xB42C0`, `0xB4780`, `0xB4AF0` and `0xB50A0` | Extended version fields, distinct batch and final handling, finish, cancellation and refusal acknowledgements. |
+| Huawei PC Manager 14 `SynergyService.dll` · `645B54FF19CE7477` | Version literals 600 and 800, `dfileCreateSocketServerPortReq`, `Negotiate#`, `DfilePercent`, and cancellation handlers | Rust accepts these version numbers and the alternate socket request. Full negotiation, split previews and the timing of each device generation still need device traces. |
 
 When a peer requests a native DFTP socket, the receiver sends `dftpCreateNativeSocketResponseNone` unless a registered handler accepts the request. The desktop uses the default response. A peer that supports fallback can continue over DFile. Recognizing DFTP control messages does not provide a native DFTP data channel.
 
@@ -239,7 +256,7 @@ bytes 4-5  transId    1-based session ID (0 for SETTING / RESPOND)
 bytes 6-7  payloadLen byte length following the 8-byte header
 ```
 
-Maximum UDP payload is **1472 bytes** (`8` header + `6` data sub-header + **1458 bytes** file data per block).
+Maximum UDP payload is **1472 bytes** (`8` header + `6` data sub-header + **1458 bytes** file data per block). A smaller SETTING response reduces the data stride for normal blocks, tail probes and retransmissions. The Rust sender enforces a local minimum of 512 bytes for a nonzero MTU. This bound is an implementation choice.
 
 ### 7.2 Control & Data Payloads
 
