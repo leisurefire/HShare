@@ -350,10 +350,11 @@ impl Discovery {
                                 let broadcast = Ipv4Addr::from(
                                     u32::from(ip) | (u32::MAX >> port(&net, "Prefix")),
                                 );
-                                for (data, p) in frames(&c, ip, mid).iter().zip([5684, 5684, 5700])
-                                {
-                                    if let Ok(sock) = UdpSocket::bind((ip, 0)) {
-                                        let _ = sock.set_broadcast(true);
+                                if let Ok(sock) = UdpSocket::bind((ip, 0)) {
+                                    let _ = sock.set_broadcast(true);
+                                    for (data, p) in
+                                        frames(&c, ip, mid).iter().zip([5684, 5684, 5700])
+                                    {
                                         for dst in [broadcast, Ipv4Addr::BROADCAST] {
                                             let _ = sock.send_to(data, (dst, p));
                                         }

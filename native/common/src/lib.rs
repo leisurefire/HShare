@@ -1,5 +1,9 @@
 use serde_json::Value;
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, LazyLock, Mutex},
+    time::{Duration, Instant},
+};
 
 pub type EventSink = Arc<dyn Fn(&str, Value) + Send + Sync>;
 
@@ -20,9 +24,31 @@ pub struct File {
     pub size: u64,
 }
 
+type NetworkCache = Mutex<Option<(Instant, Vec<Value>)>>;
+
+const NETWORKS_CACHE_TTL: Duration = Duration::from_millis(1500);
+static NETWORKS_CACHE: LazyLock<NetworkCache> = LazyLock::new(|| Mutex::new(None));
+
 /// Return one private unicast IPv4 address per active multicast adapter.
-/// The names are persisted by the desktop, so use the Windows friendly name.
+/// Cached briefly to avoid repeated Win32 GetAdaptersAddresses calls on hot
+/// discovery paths. The names are persisted by the desktop, so use the
+/// Windows friendly name.
 pub fn networks() -> Vec<Value> {
+    if let Ok(guard) = NETWORKS_CACHE.lock() {
+        if let Some((at, cached)) = guard.as_ref() {
+            if at.elapsed() < NETWORKS_CACHE_TTL {
+                return cached.clone();
+            }
+        }
+    }
+    let result = query_networks();
+    if let Ok(mut guard) = NETWORKS_CACHE.lock() {
+        *guard = Some((Instant::now(), result.clone()));
+    }
+    result
+}
+
+fn query_networks() -> Vec<Value> {
     use std::net::Ipv4Addr;
     use windows_sys::Win32::{NetworkManagement::IpHelper::*, Networking::WinSock::*};
     let mut result = vec![];
@@ -85,4 +111,60 @@ pub fn networks() -> Vec<Value> {
         )
     });
     result
+}
+
+/// Return free bytes available to the current user on the volume containing
+/// `path` (or its nearest existing ancestor). Returns `None` if unavailable.
+pub fn available_space(path: &Path) -> Option<u64> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetDiskFreeSpaceExW(
+                lp_directory_name: *const u16,
+                lp_free_bytes_available_to_caller: *mut u64,
+                lp_total_number_of_bytes: *mut u64,
+                lp_total_number_of_free_bytes: *mut u64,
+            ) -> i32;
+        }
+        let mut target = path;
+        while !target.exists() {
+            target = target.parent()?;
+        }
+        let wide: Vec<u16> = target
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut free_available = 0u64;
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                wide.as_ptr(),
+                &mut free_available,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        (ok != 0).then_some(free_available)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn available_space_reports_temp_volume() {
+        let free = available_space(&std::env::temp_dir());
+        #[cfg(windows)]
+        assert!(free.is_some_and(|bytes| bytes > 0));
+        #[cfg(not(windows))]
+        assert!(free.is_none());
+    }
 }
