@@ -8,6 +8,8 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+
+	"honshare/internal/ui"
 )
 
 // Pin the native library for the process lifetime. The Rust session releases
@@ -24,7 +26,7 @@ func loadLAN(path string) (*lanLibrary, error) {
 		return loadedLibrary, nil
 	}
 	if !filepath.IsAbs(path) {
-		return nil, errors.New("需要绝对路径")
+		return nil, errors.New(ui.Text("需要绝对路径", "An absolute path is required."))
 	}
 	dll, err := windows.LoadDLL(path)
 	if err != nil {
@@ -56,7 +58,7 @@ func openLANPort(path string, config []byte) (lanPort, error) {
 	}
 	p := &nativePort{lib, make([]byte, 64*1024)}
 	if !p.call(1, config) {
-		return nil, errors.New("局域网会话正在使用中")
+		return nil, errors.New(ui.Text("局域网会话正在使用中", "Network session in use."))
 	}
 	return p, nil
 }
@@ -67,7 +69,7 @@ func (p *nativePort) call(op uintptr, b []byte) bool {
 }
 func (p *nativePort) Write(b []byte) (int, error) {
 	if !p.call(2, b) {
-		return 0, errors.New("局域网会话忙或已关闭")
+		return 0, errors.New(ui.Text("局域网会话忙或已关闭", "Network session busy or closed."))
 	}
 	return len(b), nil
 }

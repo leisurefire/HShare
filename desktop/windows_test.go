@@ -12,9 +12,9 @@ func TestWindowOptions(t *testing.T) {
 	if main.Frameless || !main.EnableFileDrop || (runtime.GOOS == "windows" && (main.Title != "HShare" || main.Windows.DisableIcon || main.BackgroundType == application.BackgroundTypeSolid)) {
 		t.Fatal("native main frame or drop target changed")
 	}
-	for page, name := range map[string]string{"privacy": "settings", "wifi": "settings", "bluetooth": "settings", "profile": "profile"} {
+	for page, name := range map[string]string{"privacy": "settings", "sharing": "settings", "profile": "profile"} {
 		o, err := panelOptions(page)
-		if err != nil || o.Name != name || o.URL != "/?panel="+page || o.Frameless || o.EnableFileDrop || o.Title == "" {
+		if err != nil || o.Name != name || o.URL != "/?panel="+page+"&lang="+language() || o.Frameless || o.EnableFileDrop || o.Title == "" {
 			t.Fatalf("invalid panel %q", page)
 		}
 	}

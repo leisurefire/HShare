@@ -26,14 +26,14 @@ func TestProfileAndVisibility(t *testing.T) {
 	if d.SaveProfile("x", "", "bad\nname", dest) == nil || d.SaveProfile("x", "", "ok", "relative") == nil || d.SaveProfile("x", "", "ok", filepath.Join(root, "profile.json")) == nil || n.Info().Nickname != p.Device {
 		t.Fatal("invalid update")
 	}
-	if lanName(p.Device, "windows") != "设备 · Windows" || lanName(p.Device, "darwin") != "设备 · Mac" {
+	if lanName(p.Device, "windows") != "设备" || lanName(p.Device, "darwin") != "设备 · Mac" {
 		t.Fatal("platform")
 	}
 	if d.SetVisibility("hidden") != nil || !hiddenAtStartup(root) || !n.Hidden() || d.SetLAN("whatever") == nil {
 		t.Fatal("hidden marker")
 	}
-	if d.SetVisibility("known") == nil || !n.Hidden() {
-		t.Fatal("empty history must fail closed")
+	if d.SetVisibility("known") == nil || d.SetVisibility("clear") == nil || !n.Hidden() {
+		t.Fatal("obsolete visibility options must not change hidden mode")
 	}
 	if d.SetVisibility("all") != nil || hiddenAtStartup(root) || n.Hidden() {
 		t.Fatal("visibility restore")
@@ -46,6 +46,8 @@ func TestToastConsent(t *testing.T) {
 		d := &Desktop{lan: w}
 		a := &d.alerts
 		a.desktop = d
+		d.hidden.Store(true)
+		a.service = &fakeNotifier{}
 		d.lanEvent(w, lanEvent{Event: "asked", ID: "hr:1", Sender: "phone", Files: []struct{ Name string }{{}}, Total: 4})
 		if w.request == nil {
 			t.Fatal("missing request")
@@ -54,7 +56,7 @@ func TestToastConsent(t *testing.T) {
 		if strings.Contains(opts.Title, "\n") || strings.Contains(opts.Body, "private") {
 			t.Fatal(opts)
 		}
-		a.syncRequests([]Request{*w.request})
+		a.syncRequests([]Request{*w.request}, nil)
 		tok := a.tokens["hr:1"]
 		a.respond("old", action)
 		a.respond(tok, "other")
@@ -71,7 +73,7 @@ func TestToastConsent(t *testing.T) {
 		if before == 0 || pipe.Len() != before || json.Unmarshal(pipe.Bytes(), &decision) != nil || decision.ID != "hr:1" || decision.Accept != (action == "accept") {
 			t.Fatal(pipe.String())
 		}
-		a.syncRequests(nil)
+		a.syncRequests(nil, nil)
 		if len(a.tokens) != 0 {
 			t.Fatal("stale token")
 		}

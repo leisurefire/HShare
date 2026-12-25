@@ -17,6 +17,7 @@ import (
 
 	"honshare/internal/node"
 	"honshare/internal/proto"
+	"honshare/internal/ui"
 )
 
 type LANNetwork struct {
@@ -101,10 +102,10 @@ func (w *lanSession) write(value any) error {
 	w.writeMu.Lock()
 	defer w.writeMu.Unlock()
 	if w.closed {
-		return errors.New("局域网会话已结束")
+		return errors.New(ui.Text("局域网会话已结束", "Network session ended."))
 	}
 	if err := json.NewEncoder(w.commands).Encode(value); err != nil {
-		return errors.New("局域网组件已断开，请重新启用")
+		return errors.New(ui.Text("局域网组件已断开，请重新启用", "Network module disconnected. Enable it again."))
 	}
 	return nil
 }
@@ -125,10 +126,7 @@ type lanPort interface {
 
 func lanName(name, platform string) string {
 	suffix := ""
-	switch platform {
-	case "windows":
-		suffix = " · Windows"
-	case "darwin":
+	if platform == "darwin" {
 		suffix = " · Mac"
 	}
 	name = strings.TrimSpace(strings.TrimSuffix(name, suffix))
@@ -153,7 +151,7 @@ func startLAN(lib, name, folder, profile string, adapters []string, handle func(
 	}
 	port, err := openLANPort(lib, config)
 	if err != nil {
-		return nil, fmt.Errorf("无法加载同 Wi-Fi 分享模块。%w", err)
+		return nil, fmt.Errorf(ui.Text("无法加载同 WLAN 分享模块。%w", "Cannot load the WLAN sharing module. %w"), err)
 	}
 	w := &lanSession{commands: port, adapters: append([]string(nil), adapters...), displayName: displayName, ready: make(chan struct{}), done: make(chan struct{}), peers: make(map[string]Peer)}
 	go func() {
@@ -182,10 +180,10 @@ func startLAN(lib, name, folder, profile string, adapters []string, handle func(
 	case <-w.ready:
 		return w, nil
 	case <-w.done:
-		return nil, errors.New("局域网启动失败，请检查网卡、接收目录和 UDP 5684 端口占用")
+		return nil, errors.New(ui.Text("局域网启动失败，请检查网卡、接收目录和 UDP 5684 端口占用", "WLAN sharing could not start. Check the adapter, inbox and UDP port 5684."))
 	case <-time.After(12 * time.Second):
 		w.stop()
-		return nil, errors.New("局域网组件启动超时")
+		return nil, errors.New(ui.Text("局域网组件启动超时", "WLAN sharing timed out during startup."))
 	}
 }
 
@@ -226,53 +224,53 @@ func (d *Desktop) SetLAN(address string) error {
 			return d.SetLANNetworks([]string{n.Name})
 		}
 	}
-	return errors.New("所选网络已断开，请重新选择私有 IPv4 网络")
+	return errors.New(ui.Text("所选网络已断开，请重新选择私有 IPv4 网络", "Network disconnected. Choose a private IPv4 network."))
 }
 
 func (d *Desktop) SetLANNetworks(names []string) error {
 	if !d.sending.CompareAndSwap(false, true) {
-		return errors.New("已有任务正在进行")
+		return errors.New(ui.Text("已有任务正在进行", "A task is already in progress."))
 	}
 	defer d.sending.Store(false)
 	defer d.mark()
 	d.modeMu.Lock()
 	defer d.modeMu.Unlock()
 	if len(names) > 16 {
-		return errors.New("最多选择 16 张网卡")
+		return errors.New(ui.Text("最多选择 16 张网卡", "Select up to 16 adapters."))
 	}
 	seen := map[string]bool{}
 	for _, name := range names {
 		if name == "" || seen[name] {
-			return errors.New("请重新选择网卡")
+			return errors.New(ui.Text("请重新选择网卡", "Select the adapters again."))
 		}
 		seen[name] = true
 	}
 	if len(names) > 0 && len(selectedLAN(names, d.LANNetworks())) != len(names) {
-		return errors.New("所选网络已断开，请刷新网卡列表")
+		return errors.New(ui.Text("所选网络已断开，请刷新网卡列表", "Network disconnected. Refresh the adapter list."))
 	}
 	return d.setLANLocked(names)
 }
 func (d *Desktop) setLANLocked(names []string) error {
 	if d.n.Hidden() {
-		return errors.New("请先开启所有人可发现，同 Wi-Fi 分享会公开设备名称")
+		return errors.New(ui.Text("请先开启所有人可发现，同 WLAN 分享会公开设备名称", "Allow everyone to discover this PC first. Same WLAN sharing makes its name visible."))
 	}
 	select {
 	case <-d.stop:
-		return errors.New("正在退出")
+		return errors.New(ui.Text("正在退出", "Exiting"))
 	default:
 	}
 	d.mu.Lock()
 	old, saved, ready := d.lan, d.preference, d.ready
 	if !ready || old != nil && old.active != "" {
 		d.mu.Unlock()
-		return errors.New("请等待当前任务完成")
+		return errors.New(ui.Text("请等待当前任务完成", "Wait for the current task to finish."))
 	}
 	d.mu.Unlock()
 	if old != nil {
 		d.mu.Lock()
 		if old.active != "" {
 			d.mu.Unlock()
-			return errors.New("有新的传输请求，请先处理")
+			return errors.New(ui.Text("有新的传输请求，请先处理", "Respond to the new transfer request first."))
 		}
 		d.lan = nil
 		d.mu.Unlock()
@@ -282,7 +280,7 @@ func (d *Desktop) setLANLocked(names []string) error {
 		c := inspectServices()
 		d.mu.Lock()
 		d.check = c
-		d.stage = "正在恢复直连"
+		d.stage = ui.Text("正在恢复直连", "Restoring Wi-Fi Direct")
 		d.mu.Unlock()
 		return d.n.ResumePhoneDiscovery(saved, len(c.Conflicts) > 0)
 	}
@@ -306,7 +304,7 @@ func (d *Desktop) setLANLocked(names []string) error {
 	}
 	d.mu.Lock()
 	d.lan = w
-	d.stage = "华为分享 · 正在同一局域网查找设备"
+	d.stage = ui.Text("华为分享 · 正在同一局域网查找设备", "Huawei Share · Looking for devices on this network")
 	d.mu.Unlock()
 	if err = w.syncNetworks(d.LANNetworks()); err == nil {
 		err = w.discover()
@@ -347,17 +345,17 @@ func (d *Desktop) lanEvent(w *lanSession, e lanEvent) {
 	switch e.Event {
 	case "broadcast":
 		if e.Failed {
-			d.issue = "部分网卡无法发送局域网广播，请检查连接和防火墙设置"
-		} else if d.issue == "部分网卡无法发送局域网广播，请检查连接和防火墙设置" {
+			d.issue = ui.Text("部分网卡无法发送局域网广播，请检查连接和防火墙设置", "Some adapters cannot broadcast. Check your connection and firewall.")
+		} else if d.issue == ui.Text("部分网卡无法发送局域网广播，请检查连接和防火墙设置", "Some adapters cannot broadcast. Check your connection and firewall.") {
 			d.issue = ""
 		}
 		return
 	case "networks":
 		w.addresses = e.Addresses
 		if len(w.addresses) == 0 {
-			d.stage = "等待所选网卡恢复连接"
+			d.stage = ui.Text("等待所选网卡恢复连接", "Waiting for the selected adapters to reconnect")
 		} else {
-			d.stage = "正在查找局域网设备"
+			d.stage = ui.Text("正在查找局域网设备", "Looking for devices on this network")
 		}
 		return
 	case "peer":
@@ -380,7 +378,7 @@ func (d *Desktop) lanEvent(w *lanSession, e lanEvent) {
 		if !strings.HasPrefix(e.ID, "hr:") || w.active != "" || len(e.Files) == 0 || e.Total < 0 {
 			return
 		}
-		names := []string{fmt.Sprintf("%d 个文件（确认后显示文件名）", len(e.Files))}
+		names := []string{fmt.Sprintf(ui.Text("%d 个文件（确认后显示文件名）", "Files: %d (names shown after acceptance)"), len(e.Files))}
 		w.expected = len(e.Files)
 		w.request = &Request{ID: e.ID, Peer: e.Sender, Kind: "file", Size: e.Total, Files: names}
 		d.newLANJob(w, node.TaskInfo{ID: e.ID, Dir: "recv", State: "pending", PeerName: e.Sender, Bytes: e.Total, Files: names})
@@ -388,11 +386,11 @@ func (d *Desktop) lanEvent(w *lanSession, e lanEvent) {
 	case "exit":
 		w.failed = true
 		clear(w.peers)
-		d.issue = "局域网组件已退出，请重新启用或切换回直连"
+		d.issue = ui.Text("局域网组件已退出，请重新启用或切换回直连", "The network module stopped. Restart it or switch to Wi-Fi Direct.")
 		e.ID = w.active
 	case "lost":
 		if w.active == "" && strings.HasPrefix(e.ID, "hr:") {
-			d.issue = "局域网 · 未进入接收确认，" + lanFailure(e.Reason)
+			d.issue = ui.Text("局域网 · 未进入接收确认，", "WLAN · Request failed before confirmation. ") + lanFailure(e.Reason)
 			return
 		}
 	}
@@ -410,7 +408,7 @@ func (d *Desktop) lanEvent(w *lanSession, e lanEvent) {
 		return
 	case "stored":
 		if (t.State != "accepted" && t.State != "running") || len(e.Names) == 0 || (w.expected < 999 && len(e.Names) != w.expected) {
-			problem = "接收结果异常"
+			problem = ui.Text("接收结果异常", "Unexpected receive result")
 		} else {
 			t.Files = e.Names
 			if len(e.Names) == 1 && filepath.IsLocal(e.Names[0]) && filepath.Base(e.Names[0]) == e.Names[0] {
@@ -420,7 +418,7 @@ func (d *Desktop) lanEvent(w *lanSession, e lanEvent) {
 	case "send":
 		switch e.State {
 		case "asking":
-			d.stage = "同 Wi-Fi · 等待手机确认"
+			d.stage = ui.Text("同 WLAN · 等待手机确认", "Same WLAN · Waiting for phone confirmation")
 			return
 		case "sending":
 			t.State = "running"
@@ -428,10 +426,10 @@ func (d *Desktop) lanEvent(w *lanSession, e lanEvent) {
 			return
 		case "sent":
 			if !e.AllFilesSent || e.Done != e.Total || e.Total != t.Bytes {
-				problem = "发送字节数与文件不一致"
+				problem = ui.Text("发送字节数与文件不一致", "Transferred byte count does not match the files.")
 			}
 		case "declined":
-			problem = "接收端未同意此次传输"
+			problem = ui.Text("接收端未同意此次传输", "The recipient did not accept.")
 			t.State = "rejected"
 		case "failed":
 			problem = lanFailure(e.Reason)
@@ -449,7 +447,7 @@ func (d *Desktop) lanEvent(w *lanSession, e lanEvent) {
 	if problem == "" {
 		t.State = "done"
 		t.Done = t.Bytes
-		d.stage = "同 Wi-Fi · 传输完成"
+		d.stage = ui.Text("同 WLAN · 传输完成", "Same WLAN · Transfer complete")
 	} else {
 		if t.State != "rejected" {
 			t.State = "error"
@@ -457,7 +455,7 @@ func (d *Desktop) lanEvent(w *lanSession, e lanEvent) {
 			d.issue = problem
 		}
 		result = errors.New(problem)
-		d.stage = "同 Wi-Fi · 传输结束"
+		d.stage = ui.Text("同 WLAN · 传输结束", "Same WLAN · Transfer ended")
 	}
 	w.request = nil
 	w.active = ""
@@ -471,13 +469,13 @@ func (d *Desktop) lanEvent(w *lanSession, e lanEvent) {
 func lanFailure(reason string) string {
 	switch reason {
 	case "busy":
-		return "局域网已有传输任务"
+		return ui.Text("局域网已有传输任务", "Another WLAN transfer is in progress.")
 	case "peer_gone":
-		return "设备已离线，请重新搜索"
+		return ui.Text("设备已离线，请重新搜索", "Device offline. Scan again.")
 	case "cancelled":
-		return "传输已取消或确认超时"
+		return ui.Text("传输已取消或确认超时", "Transfer cancelled or confirmation timed out.")
 	}
-	return fmt.Sprintf("局域网分享失败 · %.200s", reason)
+	return fmt.Sprintf(ui.Text("局域网分享失败 · %.200s", "WLAN sharing failed · %.200s"), reason)
 }
 
 func (d *Desktop) newLANJob(w *lanSession, t node.TaskInfo) {
@@ -495,7 +493,7 @@ func (d *Desktop) answerLAN(id string, accept bool) error {
 	defer d.mu.Unlock()
 	w := d.lan
 	if w == nil || w.request == nil || w.request.ID != id {
-		return errors.New("接收请求已结束")
+		return errors.New(ui.Text("接收请求已结束", "Request expired."))
 	}
 	if err := w.write(map[string]any{"do": "answer", "id": id, "accept": accept}); err != nil {
 		return err
@@ -516,7 +514,7 @@ func (d *Desktop) sendLAN(peer string, files []File, paths []string) error {
 	w := d.lan
 	if w == nil || w.failed || w.peers[peer].Key == "" || w.active != "" {
 		d.mu.Unlock()
-		return errors.New("设备已离线或正在接收，请稍后再试")
+		return errors.New(ui.Text("设备已离线或正在接收，请稍后再试", "Device offline or busy. Try again later."))
 	}
 	id := fmt.Sprintf("hs:%d", time.Now().UnixNano())
 	task := node.TaskInfo{ID: id, PeerName: w.peers[peer].Nickname, Dir: "send", State: "pending"}
@@ -544,7 +542,7 @@ func (d *Desktop) sendLAN(peer string, files []File, paths []string) error {
 		}
 		return err
 	case <-d.stop:
-		return errors.New("正在退出")
+		return errors.New(ui.Text("正在退出", "Exiting"))
 	}
 }
 

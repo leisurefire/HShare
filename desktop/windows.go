@@ -5,12 +5,14 @@ import (
 	"runtime"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
+
+	"honshare/internal/ui"
 )
 
 func mainWindowOptions() application.WebviewWindowOptions {
 	o := application.WebviewWindowOptions{
 		Name: "main", Title: "HShare", Width: 980, Height: 700,
-		MinWidth: 740, MinHeight: 540, EnableFileDrop: true, URL: "/",
+		MinWidth: 740, MinHeight: 540, EnableFileDrop: true, URL: "/?lang=" + language(),
 	}
 	configureFrame(&o)
 	return o
@@ -22,14 +24,14 @@ func panelOptions(page string) (application.WebviewWindowOptions, error) {
 	}
 	switch page {
 	case "profile":
-		o.Name, o.Title = "profile", "本机资料 · HShare"
-	case "privacy", "wifi", "bluetooth":
-		o.Name, o.Title = "settings", "发现设置 · HShare"
+		o.Name, o.Title = "profile", ui.Text("本机资料 · HShare", "This PC · HShare")
+	case "privacy", "sharing":
+		o.Name, o.Title = "settings", ui.Text("设置 · HShare", "Settings · HShare")
 		o.Width, o.Height = 590, 650
 	default:
-		return o, errors.New("未知窗口")
+		return o, errors.New(ui.Text("未知窗口", "Unknown window"))
 	}
-	o.URL = "/?panel=" + page
+	o.URL = "/?panel=" + page + "&lang=" + language()
 	configureFrame(&o)
 	return o, nil
 }
