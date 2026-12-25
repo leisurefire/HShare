@@ -81,6 +81,67 @@ fn payload<'a>(packet: &'a [u8], path: &str) -> Option<&'a [u8]> {
     }
     None
 }
+// HONOR NearbyEx 5.5 AssembleCoapAndOtherPCBLEAdv. The size following
+// 0x7f counts bytes from the flags through the last TLV, excluding the name.
+// Keep the tested driver profile intact. On third-party PCs without a driver,
+// derive the six-byte token from HShare's own ID, never the machine serial.
+fn third_share(c: &Value) -> Option<String> {
+    let vendor = s(c, "manufacturer").trim();
+    let id = s(c, "udid");
+    if vendor.is_empty() || vendor.eq_ignore_ascii_case("HONOR") || id.is_empty() {
+        return None;
+    }
+    if vendor.chars().any(char::is_control) {
+        return None;
+    }
+    let vendor = &vendor[..vendor.floor_char_boundary(32)];
+    let name = s(c, "nickname");
+    let nonce = c["share_nonce"].as_u64()? as u16;
+    let mut bytes = vec![0x7f, 0, 0x56, 0];
+    bytes.extend(nonce.to_be_bytes());
+    let band = match c["wifi_freq"].as_u64() {
+        Some(5000..=5999) => 0,
+        _ => 1,
+    };
+    bytes.extend([0x70, 1, 1, 0x71, 1, band, 0x72, vendor.len() as u8]);
+    bytes.extend(vendor.as_bytes());
+    bytes.extend([0x73, 6]);
+    bytes.extend(&Sha256::digest(id)[26..]);
+    bytes[1] = (bytes.len() - 2) as u8;
+    bytes.extend(&name.as_bytes()[..name.floor_char_boundary(20)]);
+    Some(hex::encode_upper(bytes))
+}
+
+fn share_fields(raw: &[u8]) -> Option<(&[u8], &str)> {
+    if !(6..=192).contains(&raw.len())
+        || raw[0] != 0x7f
+        || !matches!(raw[2], 0x52 | 0x53 | 0x55..=0x57)
+    {
+        return None;
+    }
+    let (header, name) = raw.split_at_checked(2 + raw[1] as usize)?;
+    let mut fields = header.get(6..)?;
+    let mut identity = None;
+    while !fields.is_empty() {
+        let (&[tag, len], rest) = fields.split_first_chunk::<2>()?;
+        let (data, rest) = rest.split_at_checked(len.into())?;
+        match tag {
+            0x70 | 0x71 if data.len() != 1 => return None,
+            0x72 if data.is_empty() || data.len() > 32 => return None,
+            0x73 if data.len() == 6 && identity.is_none() => identity = Some(data),
+            0x73 => return None,
+            0x70..=0x7f => (),
+            _ => return None,
+        }
+        fields = rest;
+    }
+    let name = std::str::from_utf8(name).ok()?.trim_end_matches('\0');
+    if name.is_empty() || name.chars().any(char::is_control) {
+        return None;
+    }
+    Some((identity?, name))
+}
+
 const PREFIX: &str = "7F19530059617001007101007205484F4E4F527306";
 fn frames(c: &Value, ip: Ipv4Addr, mid: u16) -> [Vec<u8>; 3] {
     let id = s(c, "udid");
@@ -105,11 +166,13 @@ fn frames(c: &Value, ip: Ipv4Addr, mid: u16) -> [Vec<u8>; 3] {
     let mut bytes = serde_json::to_vec(&full).unwrap();
     bytes.push(0);
     let compact=format!("{{\n\"capabilityBitmap\": [\n0\n],\n\"deviceHash\": \"\",\n\"deviceId\": {},\n\"devicename\": {},\n\"hicomversion\": \"2.1.0.0\",\n\"mode\": 1,\n\"serviceData\": \"port:{p},castPlus:cust\",\n\"type\": 12,\n\"wlanIp\": \"{ip}\"\n}}",json!(did),json!(name));
-    let share = format!(
-        "{PREFIX}{}{}",
-        token(s(c, "summary")),
-        hex::encode_upper(name)
-    );
+    let share = third_share(c).unwrap_or_else(|| {
+        format!(
+            "{PREFIX}{}{}",
+            token(s(c, "summary")),
+            hex::encode_upper(name)
+        )
+    });
     [
         coap("device_discover", mid, 2, &bytes),
         coap(
@@ -132,16 +195,13 @@ fn parse(packet: &[u8], kind: u16, ip: &str) -> Option<Value> {
     if kind == 5700 {
         let data = payload(packet, "share_discover")?;
         let raw = hex::decode(data).unwrap_or_else(|_| data.to_vec());
-        if raw.len() > 128 || raw.len() < 27 || raw[0] != 127 || &raw[14..19] != b"HONOR" {
-            return None;
-        }
-        let label = std::str::from_utf8(&raw[27..]).ok()?.trim_end_matches('\0');
+        let (token, label) = share_fields(&raw)?;
         let (name, hints) = label
             .split_once(":dtcp=")
             .map(|(n, _)| (n, &label[n.len() + 1..]))
             .unwrap_or((label, ""));
         return Some(
-            json!({"ip":ip,"nickname":name,"btname":name,"deviceType":3,"summary":hash(&format!("share:{name}")),"port":16778,"dtcpPort":field(hints,"dtcp").parse::<u16>().unwrap_or(0),"dfilePort":field(hints,"dfile").parse::<u16>().unwrap_or(0)}),
+            json!({"ip":ip,"nickname":name,"btname":name,"deviceType":3,"summary":format!("share:{}",hex::encode_upper(token)),"port":0,"shareDiscovery":true,"dtcpPort":field(hints,"dtcp").parse::<u16>().unwrap_or(0),"dfilePort":field(hints,"dfile").parse::<u16>().unwrap_or(0)}),
         );
     }
     if kind != 5684 {
@@ -342,7 +402,12 @@ impl Discovery {
                                 .send_to(data.as_bytes(), (Ipv4Addr::BROADCAST, port(&c, "udp")));
                         }
                         if c["coap_active"] == true && (tick % 10 == 0 || now) {
-                            c["device_hash"] = state.radio_info()["device_hash"].clone();
+                            let radio = state.radio_info();
+                            c["device_hash"] = radio["device_hash"].clone();
+                            if radio["advertising_ready"] != false {
+                                c["manufacturer"] = Value::Null;
+                            }
+                            c["wifi_freq"] = radio["wifi_freq"].clone();
                             for net in hshare_common::networks() {
                                 let Ok(ip) = s(&net, "Address").parse::<Ipv4Addr>() else {
                                     continue;
@@ -435,6 +500,37 @@ mod tests {
             assert_eq!(p[0]["bleAddr"], "01");
         }
     }
+    #[test]
+    fn third_party_share_uses_variable_length_fields_and_a_stable_identity() {
+        let c = json!({"manufacturer":"Example PC","nickname":"这是一台长名字的电脑","share_nonce":0x1234,"udid":"test","wifi_freq":5180});
+        let raw = hex::decode(third_share(&c).unwrap()).unwrap();
+        assert_eq!(
+            &raw[..14],
+            &[0x7f, 30, 0x56, 0, 0x12, 0x34, 0x70, 1, 1, 0x71, 1, 0, 0x72, 10]
+        );
+        let (id, name) = share_fields(&raw).unwrap();
+        assert_eq!(id, &Sha256::digest(b"test")[26..]);
+        assert_eq!(name, "这是一台长名");
+        let packet = frames(&c, "192.168.0.2".parse().unwrap(), 2);
+        let peer = parse(&packet[2], 5700, "192.168.0.2").unwrap();
+        assert_eq!(peer["nickname"], name);
+        assert_eq!(peer["port"], 0);
+        let c0 = Core::new(json!({}));
+        c0.event("peer", peer);
+        assert_eq!(c0.desktop_status()["Peers"], json!([]));
+        for i in 0..=32 {
+            assert!(share_fields(&raw[..i]).is_none());
+        }
+        for i in [1, 7, 10, 13, 25] {
+            let mut bad = raw.clone();
+            bad[i] = 255;
+            assert!(share_fields(&bad).is_none());
+        }
+        let mut other = c;
+        other["manufacturer"] = "HONOR".into();
+        assert!(third_share(&other).is_none());
+    }
+
     #[test]
     fn coap_both_forms_and_hex() {
         let c = json!({"nickname":"测试电脑","summary":"aabbccddeeff","udid":"abc","tcp":5454,"active":true});

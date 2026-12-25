@@ -249,7 +249,8 @@ impl Peers {
             .map(|row| {
                 let mut d = row.data.clone();
                 d["Waiting"] = json!(
-                    matches!(port(&d, "deviceType"), 0 | 5 | 6 | 7)
+                    (matches!(port(&d, "deviceType"), 0 | 5 | 6 | 7)
+                        || d["shareDiscovery"] == true)
                         && row.ble_until.is_none()
                         && port(&d, "udpPort") == 0
                         && !real(&d)
