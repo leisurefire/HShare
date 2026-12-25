@@ -1,6 +1,6 @@
 //! Big-endian DTCP:Data stream. Unlike the legacy TCP stream, the strings
 //! carry byte counts, including for UTF-8 names.
-use anyhow::{bail, ensure, Result};
+use anyhow::{ensure, Result};
 use byteorder::{BigEndian as BE, ReadBytesExt, WriteBytesExt};
 use hshare_common::File;
 use std::{
@@ -15,6 +15,7 @@ pub struct Preview {
     pub sender: String,
     pub total: u64,
     pub files: Vec<(String, u64)>,
+    pub text: Option<String>,
 }
 
 fn string(input: &mut impl Read) -> Result<String> {
@@ -34,29 +35,43 @@ pub(crate) fn skip_blob(input: &mut impl Read) -> Result<()> {
     Ok(())
 }
 
-fn decode(input: &mut impl Read) -> Result<Preview> {
+fn decode(input: &mut impl Read, peer_version: u32) -> Result<Preview> {
     let mut input = input.take(96 << 20);
     let r = &mut input;
     let session = string(r)?;
     let total = r.read_u64::<BE>()?;
-    let _share = r.read_u32::<BE>()?;
+    let share = r.read_u32::<BE>()?;
     let kind = r.read_u32::<BE>()?;
     let sender = string(r)?;
-    for _ in 0..4 {
-        string(r)?;
-    } // label, content, source and first name
-    r.read_u64::<BE>()?;
-    let count = r.read_u32::<BE>()?;
-    match kind {
-        1 => {
-            ensure!(count <= 64, "DTCP:Data too many thumbnails");
-            for _ in 0..count {
-                skip_blob(r)?;
-            }
-            skip_blob(r)?; // media TLV (image, video, APK counts)
+    string(r)?; // label
+    let content = string(r)?;
+    string(r)?; // source
+    if share == 5 && kind == 3 {
+        // TextPreviewInfo adds a single string to the four base strings.
+        // Keep the message private until the recipient accepts the request.
+        let message = string(r)?;
+        let text = if message.is_empty() { content } else { message };
+        ensure!(!text.is_empty(), "DTCP:Data empty text");
+        return Ok(Preview {
+            session,
+            sender,
+            total: text.len() as u64,
+            files: Vec::new(),
+            text: Some(text),
+        });
+    }
+    ensure!(
+        matches!(kind, 1 | 2),
+        "DTCP:Data unknown preview type {kind}"
+    );
+    string(r)?; // first name
+    r.read_u64::<BE>()?; // preview size
+    r.read_u32::<BE>()?; // file count, also present in MediaPreviewInfo
+    if kind == 1 {
+        skip_blob(r)?; // a single thumbnail byte buffer for the whole selection
+        if peer_version >= 400 {
+            skip_blob(r)?; // optional media count TLVs introduced in version 400
         }
-        2 => (),
-        _ => bail!("DTCP:Data unknown preview type {kind}"),
     }
     let n = r.read_u32::<BE>()?;
     ensure!(
@@ -86,18 +101,26 @@ fn decode(input: &mut impl Read) -> Result<Preview> {
         sender,
         total,
         files,
+        text: None,
     })
 }
 
 pub fn read_preview(data: &mut TcpStream) -> Result<Preview, String> {
-    fn read(data: &mut TcpStream) -> Result<Preview> {
+    read_preview_for_version(data, 700)
+}
+
+pub fn read_preview_for_version(
+    data: &mut TcpStream,
+    peer_version: u32,
+) -> Result<Preview, String> {
+    fn read(data: &mut TcpStream, peer_version: u32) -> Result<Preview> {
         data.set_read_timeout(Some(Duration::from_secs(20)))?;
-        let preview = decode(data)?;
+        let preview = decode(data, peer_version)?;
         data.set_write_timeout(Some(Duration::from_secs(5)))?;
         data.write_u32::<BE>(0)?; // no avatar
         Ok(preview)
     }
-    read(data).map_err(|e| e.to_string())
+    read(data, peer_version).map_err(|e| e.to_string())
 }
 
 pub(crate) fn encode(session: &str, sender: &str, files: &[File]) -> Result<Vec<u8>> {
@@ -165,7 +188,7 @@ mod tests {
             size: 206,
         };
         let bytes = encode("-123", "test", &[file]).unwrap();
-        let preview = decode(&mut bytes.as_slice()).unwrap();
+        let preview = decode(&mut bytes.as_slice(), 700).unwrap();
         assert_eq!(preview.files, [("分享.png".into(), 206)]);
         assert!(bytes.ends_with(b"image/*"));
         let mut media = bytes.clone();
@@ -175,9 +198,45 @@ mod tests {
             offset..offset,
             [0, 0, 0, 2, 255, 216, 0, 0, 0, 9, 1, 0, 0, 0, 4, 0, 0, 0, 1],
         );
-        assert_eq!(decode(&mut media.as_slice()).unwrap().files, preview.files);
+        assert_eq!(
+            decode(&mut media.as_slice(), 700).unwrap().files,
+            preview.files
+        );
         for n in 0..bytes.len() {
-            assert!(decode(&mut &bytes[..n]).is_err());
+            assert!(decode(&mut &bytes[..n], 700).is_err());
+        }
+    }
+
+    #[test]
+    fn media_has_one_thumbnail_buffer_even_for_large_selections() {
+        let file = File {
+            name: "图.jpg".into(),
+            size: 17,
+            path: Default::default(),
+            inline: None,
+        };
+        let mut bytes = encode("-123", "test", &vec![file; 65]).unwrap();
+        bytes[21] = 1;
+        let count = 65u32.to_be_bytes();
+        let offset = bytes
+            .windows(8)
+            .position(|p| p == [count, count].concat())
+            .unwrap()
+            + 4;
+        let mut legacy = bytes.clone();
+        legacy.splice(offset..offset, [0, 0, 0, 0]);
+        let preview = decode(&mut legacy.as_slice(), 200).unwrap();
+        assert_eq!(preview.files.len(), 65);
+        assert_eq!(preview.total, 65 * 17);
+        let mut thumbnail = vec![0, 0, 0, 3, 1, 2, 3, 0, 0, 0, 27];
+        for (tag, value) in [(1, 65), (2, 0), (3, 0)] {
+            thumbnail.extend([tag, 0, 0, 0, 4, 0, 0, 0, value]);
+        }
+        bytes.splice(offset..offset, thumbnail);
+        for version in [400, 600, 700, 800, 900] {
+            let mut input = bytes.as_slice();
+            assert_eq!(decode(&mut input, version).unwrap().files, preview.files);
+            assert!(input.is_empty());
         }
     }
 }

@@ -9,7 +9,7 @@ use crate::{
     wire::{first, tlv},
     Session,
 };
-use anyhow::{anyhow, bail, ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use hshare_common::{File, Host};
 use hshare_lan::identity::key_hash;
 use hshare_radio::{Bridge, GattStream, P2pInfo};
@@ -403,6 +403,9 @@ fn serve(tcp: &mut Channel<TcpStream>, host: &Host, stopped: &AtomicBool) -> Res
         .set_read_timeout(Some(Duration::from_millis(250)))?;
     let (tx, rx) = mpsc::channel();
     let (done_tx, done_rx) = mpsc::channel();
+    let (version_tx, version_rx) = mpsc::channel();
+    let mut version_tx = Some(version_tx);
+    let mut version_rx = Some(version_rx);
     let mut preview_tx = Some(tx);
     let mut preview_rx = Some(rx);
     let mut command = None;
@@ -459,22 +462,30 @@ fn serve(tcp: &mut Channel<TcpStream>, host: &Host, stopped: &AtomicBool) -> Res
                         })?;
                         if req.tag == "DTCP:Cmd" {
                             let rx = preview_rx.take().unwrap();
+                            let version = version_tx.take().unwrap();
                             let peer = tcp.peer_summary.clone();
                             command = Some(socket.try_clone()?);
                             let done = done_tx.clone();
                             scope.spawn(move || {
-                                let result = hshare_transfer::receive_p2p(socket, rx, host, &peer);
+                                let result = hshare_transfer::receive_p2p_negotiated(
+                                    socket, rx, host, &peer, version,
+                                );
                                 let _ = done.send(result);
                             });
                         } else {
-                            let preview = hshare_transfer::read_preview(&mut socket)
-                                .map_err(anyhow::Error::msg)?;
-                            preview_tx
-                                .take()
-                                .unwrap()
-                                .send(preview)
-                                .map_err(|_| anyhow!("DTCP session ended"))?;
-                            data = Some(socket);
+                            // Data can arrive before Cmd. Never block the CCMP loop on
+                            // a version or preview that needs another socket to progress.
+                            let tx = preview_tx.take().unwrap();
+                            let version = version_rx.take().unwrap();
+                            data = Some(socket.try_clone()?);
+                            scope.spawn(move || {
+                                let Ok(version) = version.recv_timeout(seconds(20)) else {
+                                    return;
+                                };
+                                let preview =
+                                    hshare_transfer::read_preview_for_version(&mut socket, version);
+                                let _ = tx.send(preview);
+                            });
                         }
                     }
                     (WIFI, 5) => {
@@ -490,7 +501,10 @@ fn serve(tcp: &mut Channel<TcpStream>, host: &Host, stopped: &AtomicBool) -> Res
         if let Some(cmd) = command.take() {
             let _ = cmd.shutdown(Shutdown::Both);
         }
-        drop(data.take());
+        drop(version_tx.take());
+        if let Some(data) = data.take() {
+            let _ = data.shutdown(Shutdown::Both);
+        }
         result
     });
     // A phone can close CCMP as the command worker reports completion.

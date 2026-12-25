@@ -5,7 +5,7 @@ use hshare_transfer::{
 use serde_json::{json, Value};
 use std::{
     fs,
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Write},
     net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket},
     path::Path,
     sync::{
@@ -348,7 +348,7 @@ fn negotiated_port_mtu_retransmit_and_finish_handshake() {
         assert_eq!(lines.next().unwrap().unwrap(), "Huawei.DTCP.Version:700");
         writeln!(
             peer,
-            "Huawei.DTCP.Version:800:1:0:usbAbilityName:0\nKeepAlive\n-55\npreviewOK\ncommonCmd#dfilePort:{port}\nconfirm"
+            "Huawei.DTCP.Version:800:1:0:usbAbilityName:0\nKeepAlive\n55\npreviewOK\ncommonCmd#dfilePort:{port}\nconfirm"
         )
         .unwrap();
         assert_eq!(lines.next().unwrap().unwrap(), "KeepAliveACK");
@@ -479,6 +479,7 @@ fn receive_two_batches_on_announced_port() {
     assert_eq!(lines.next().unwrap().unwrap(), "KeepAliveACK");
     tx.send(Preview {
         session,
+        text: None,
         sender: "Phone".into(),
         total: 2,
         files: vec![("a".into(), 1), ("b".into(), 1)],
@@ -530,4 +531,74 @@ fn receive_two_batches_on_announced_port() {
         .filter_map(|(_, v)| v["done"].as_u64())
         .collect();
     assert_eq!(progress, [0, 1, 2]);
+}
+
+#[test]
+fn native_text_preview_requires_consent_and_never_opens_dfile() {
+    use hshare_transfer::{read_preview_for_version, receive_p2p_negotiated};
+    for accepted in [false, true] {
+        let dst = tempfile::tempdir().unwrap();
+        let (mut receiver, events) = host(dst.path(), 0, accepted);
+        let text = "测试\nhello 🌎";
+        receiver.decide = Arc::new(move |offer| {
+            assert_eq!(offer["kind"], "text");
+            assert_eq!(offer["peer"], "Phone");
+            assert_eq!(offer["files"], json!([]));
+            assert!(!offer.to_string().contains("hello"));
+            accepted
+        });
+        let (mut peer, cmd) = pair();
+        let (mut sender, mut data) = pair();
+        let (tx, rx) = mpsc::channel();
+        let (version_tx, version_rx) = mpsc::channel();
+        let command =
+            thread::spawn(move || receive_p2p_negotiated(cmd, rx, &receiver, "id", version_tx));
+        let wait = Duration::from_secs(3);
+        peer.set_read_timeout(Some(wait)).unwrap();
+        sender.set_read_timeout(Some(wait)).unwrap();
+        let mut lines = BufReader::new(peer.try_clone().unwrap()).lines();
+        writeln!(peer, "Huawei.DTCP.Version:900:1").unwrap();
+        assert_eq!(lines.next().unwrap().unwrap(), "Huawei.DTCP.Version:700");
+        let session = lines.next().unwrap().unwrap();
+        let version = version_rx.recv_timeout(wait).unwrap();
+        assert_eq!(version, 900);
+        let mut bytes = Vec::new();
+        let put = |out: &mut Vec<u8>, s: &str| {
+            out.extend((s.len() as u16).to_be_bytes());
+            out.extend(s.as_bytes());
+        };
+        put(&mut bytes, &session);
+        bytes.extend(0u64.to_be_bytes());
+        bytes.extend(5u32.to_be_bytes());
+        bytes.extend(3u32.to_be_bytes());
+        for s in ["Phone", "TextInfo", "summary", "source", text] {
+            put(&mut bytes, s);
+        }
+        sender.write_all(&bytes).unwrap();
+        tx.send(read_preview_for_version(&mut data, version))
+            .unwrap();
+        let mut avatar = [1; 4];
+        sender.read_exact(&mut avatar).unwrap();
+        assert_eq!(avatar, [0; 4]);
+        assert_eq!(lines.next().unwrap().unwrap(), "previewOK");
+        if accepted {
+            assert_eq!(lines.next().unwrap().unwrap(), "confirm");
+            assert_eq!(lines.next().unwrap().unwrap(), "finish");
+            writeln!(peer, "finishOK").unwrap();
+        } else {
+            assert_eq!(lines.next().unwrap().unwrap(), "reject");
+            writeln!(peer, "rejectOK").unwrap();
+        }
+        assert_eq!(command.join().unwrap().is_ok(), accepted);
+        let mut messages = vec![];
+        for (kind, payload) in events.try_iter() {
+            if kind == "text" {
+                messages.push(payload)
+            } else {
+                assert!(!payload.to_string().contains("hello"))
+            }
+        }
+        assert_eq!(messages, if accepted { vec![json!(text)] } else { vec![] });
+        assert_eq!(fs::read_dir(dst.path()).unwrap().count(), 0);
+    }
 }

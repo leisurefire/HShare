@@ -22,6 +22,7 @@ struct Commands {
     stream: TcpStream,
     lines: Receiver<io::Result<String>>,
     finish_pending: bool,
+    peer_version: u32,
 }
 
 impl Drop for Commands {
@@ -60,6 +61,7 @@ impl Commands {
             stream,
             lines,
             finish_pending: false,
+            peer_version: 0,
         };
         cmd.send("Huawei.DTCP.Version:700")?;
         let deadline = Instant::now() + Duration::from_secs(15);
@@ -69,7 +71,9 @@ impl Commands {
                 // HONOR appends optional colon-separated capabilities after
                 // the numeric version. Do not claim unsupported capabilities.
                 let version = v.split(':').next().unwrap_or_default();
-                ensure!(version.parse::<u32>().is_ok(), "invalid DTCP version");
+                cmd.peer_version = version
+                    .parse::<u32>()
+                    .map_err(|_| anyhow!("invalid DTCP version"))?;
                 break;
             }
             cmd.handle(&line)?;
@@ -234,7 +238,12 @@ fn sender(
     let deadline = Instant::now() + Duration::from_secs(15);
     let session = loop {
         let line = cmd.read(deadline.saturating_duration_since(Instant::now()))?;
-        if line.starts_with('-') {
+        if line
+            .strip_prefix('-')
+            .unwrap_or(&line)
+            .parse::<u64>()
+            .is_ok()
+        {
             break line;
         }
         cmd.handle(&line)?;
@@ -378,15 +387,23 @@ pub fn send_p2p(
     .map_err(|e| e.to_string())
 }
 
+enum PreviewInput {
+    Decoded(Receiver<Preview>),
+    Negotiated(Receiver<Result<Preview, String>>, mpsc::Sender<u32>),
+}
+
 fn receive(
     cmd: TcpStream,
-    preview_rx: Option<Receiver<Preview>>,
+    preview_rx: Option<PreviewInput>,
     host: &Host,
     peer: &str,
     socket: Option<Arc<dfile::Receiver>>,
 ) -> Result<()> {
     let ip = cmd.peer_addr()?.ip();
     let mut cmd = Commands::start(cmd)?;
+    if let Some(PreviewInput::Negotiated(_, tx)) = &preview_rx {
+        tx.send(cmd.peer_version)?;
+    }
     let mut digits = [0; 4];
     SystemRandom::new()
         .fill(&mut digits)
@@ -397,19 +414,27 @@ fn receive(
         Some(rx) => {
             let deadline = Instant::now() + Duration::from_secs(25);
             let preview = loop {
-                match rx.recv_timeout(Duration::from_millis(50)) {
-                    Ok(preview) => break preview,
+                let wait = Duration::from_millis(50);
+                let next = match &rx {
+                    PreviewInput::Decoded(rx) => rx.recv_timeout(wait).map(Ok),
+                    PreviewInput::Negotiated(rx, _) => rx.recv_timeout(wait),
+                };
+                match next {
+                    Ok(preview) => break preview.map_err(anyhow::Error::msg)?,
+
                     Err(mpsc::RecvTimeoutError::Disconnected) => bail!("DTCP preview disconnected"),
                     Err(mpsc::RecvTimeoutError::Timeout) => cmd.poll()?,
                 }
                 ensure!(Instant::now() < deadline, "DTCP preview timeout");
             };
             ensure!(preview.session == session, "DTCP preview session mismatch");
-            stage(
-                host,
-                "接收 · 已收到文件预览",
-                "Receiving · File preview received",
-            );
+            if preview.text.is_none() {
+                stage(
+                    host,
+                    "接收 · 已收到文件预览",
+                    "Receiving · File preview received",
+                );
+            }
             thread::sleep(Duration::from_millis(60));
             Some(preview)
         }
@@ -428,6 +453,8 @@ fn receive(
         .flat_map(|p| p.files.iter().map(|(name, _)| name))
         .collect();
     let total = preview.as_ref().map_or(0, |p| p.total);
+    let message = preview.as_ref().and_then(|p| p.text.as_deref());
+    let kind = if message.is_some() { "text" } else { "file" };
     let sizes: Vec<_> = preview
         .iter()
         .flat_map(|p| p.files.iter().map(|(_, size)| *size))
@@ -435,11 +462,11 @@ fn receive(
     if preview.is_some() {
         (host.event)(
             "task",
-            json!({"id":id,"direction":"recv","peer":peer,"peerName":name,"kind":"file","files":names,"bytes":total,"done":0,"state":"pending"}),
+            json!({"id":id,"direction":"recv","peer":peer,"peerName":name,"kind":kind,"files":names,"bytes":total,"done":0,"state":"pending"}),
         );
     }
     let run = || -> Result<()> {
-        if total > 0 {
+        if total > 0 && message.is_none() {
             let folder = (host.config)()["folder"].as_str().unwrap_or("").to_owned();
             if !folder.is_empty() {
                 if let Some(free) = hshare_common::available_space(Path::new(&folder)) {
@@ -452,7 +479,7 @@ fn receive(
         }
         if !cmd.decide(
             host,
-            json!({"id":id,"peer":name,"files":names,"sizes":sizes,"size":total,"kind":"file"}),
+            json!({"id":id,"peer":name,"files":names,"sizes":sizes,"size":total,"kind":kind}),
         )? {
             cmd.terminal("reject", "rejectOK");
             bail!("dtcp: transfer rejected by user")
@@ -470,6 +497,13 @@ fn receive(
                     Err(mpsc::RecvTimeoutError::Timeout) => break,
                 }
             }
+        }
+        if let Some(message) = message {
+            cmd.send("confirm")?;
+            (host.event)("text", json!(message));
+            (host.event)("task", json!({"id":id,"done":total}));
+            cmd.terminal("finish", "finishOK");
+            return Ok(());
         }
         // Only advertise a port after acceptance and a successful bind.
         // Fixed-port clients keep the plain previewOK / confirm exchange.
@@ -567,7 +601,32 @@ pub fn receive_p2p(
     host: &Host,
     peer_summary: &str,
 ) -> Result<(), String> {
-    receive(cmd, Some(preview_rx), host, peer_summary, None).map_err(|e| e.to_string())
+    receive(
+        cmd,
+        Some(PreviewInput::Decoded(preview_rx)),
+        host,
+        peer_summary,
+        None,
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// Publish the negotiated peer version before the data worker parses its preview.
+pub fn receive_p2p_negotiated(
+    cmd: TcpStream,
+    preview_rx: Receiver<Result<Preview, String>>,
+    host: &Host,
+    peer_summary: &str,
+    version_tx: mpsc::Sender<u32>,
+) -> Result<(), String> {
+    receive(
+        cmd,
+        Some(PreviewInput::Negotiated(preview_rx, version_tx)),
+        host,
+        peer_summary,
+        None,
+    )
+    .map_err(|e| e.to_string())
 }
 
 pub(crate) fn receive_lan(cmd: TcpStream, host: &Host, rx: Arc<dfile::Receiver>) -> Result<()> {

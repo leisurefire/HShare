@@ -9,9 +9,9 @@ mod preview;
 mod storage;
 
 pub use dfile::{listen, Server};
-pub use dtcp::{receive_p2p, send_lan, send_p2p};
+pub use dtcp::{receive_p2p, receive_p2p_negotiated, send_lan, send_p2p};
 pub use legacy::{receive_legacy, send_legacy};
-pub use preview::{read_preview, Preview};
+pub use preview::{read_preview, read_preview_for_version, Preview};
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
