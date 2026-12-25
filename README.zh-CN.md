@@ -33,7 +33,7 @@ HShare 让 Windows 电脑与附近的荣耀分享、华为分享设备互传文�
 
 ## 在 Windows 上构建
 
-`0.2.2` 使用 Rust 工作区和 Tauri 2，保留 Svelte 界面。仓库里的旧版构建说明见 [v0.1.15](https://github.com/leisurefire/HShare/tree/v0.1.15)。
+`0.2.3` 使用 Rust 工作区和 Tauri 2，保留 Svelte 界面。仓库里的旧版构建说明见 [v0.1.15](https://github.com/leisurefire/HShare/tree/v0.1.15)。
 
 桌面版需要 Rust x64 MSVC 工具链、Visual Studio C++ 生成工具、Windows SDK、Node.js 24、pnpm 11.25.0 和 NSIS 3。已使用的工具版本见[构建说明](docs/HuaweiShare-NOTICE.txt)。
 
@@ -51,7 +51,7 @@ pnpm --dir desktop/frontend install --frozen-lockfile
 
 向 `main` 推送、提交到 `main` 的 PR 和手动运行都会触发 [GitHub Actions](https://github.com/leisurefire/HShare/actions/workflows/windows.yml) 测试并构建 Windows x64 版本。`windows-amd64` 构建产物保留 14 天。
 
-发布前同步更新 `native/app/Cargo.toml`、`desktop/frontend/package.json` 中的版本号、`native/Cargo.lock` 和[更新记录](docs/RELEASE_NOTES.md)，再为通过测试的提交推送对应标签，例如 `v0.2.2`。只有推送匹配的版本标签且全部检查通过后，才会自动发布安装包、便携版 ZIP、命令行 ZIP 和 `SHA256SUMS`。
+发布前同步更新 `native/app/Cargo.toml`、`desktop/frontend/package.json` 中的版本号、`native/Cargo.lock` 和[更新记录](docs/RELEASE_NOTES.md)，再为通过测试的提交推送对应标签，例如 `v0.2.3`。只有推送匹配的版本标签且全部检查通过后，才会自动发布安装包、便携版 ZIP、命令行 ZIP 和 `SHA256SUMS`。
 
 ### 命令行和本地网页
 

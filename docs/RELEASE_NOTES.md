@@ -1,5 +1,12 @@
 # HShare release notes
 
+## HShare desktop 0.2.3 (migration build)
+
+- Incoming prompts describe image, video and audio counts. Wi-Fi Direct supports a bounded JPEG or PNG preview. Windows supplies local thumbnails for selected pictures and videos.
+- Only active tasks remain in memory. Failures trigger a temporary message in the app or a Windows notification in the background. Dropped the history view and automatic hashing of previous transfers.
+- Wait for WinRT GATT to settle, release Intel advertising slots before switching and restore the previous mode when a manual switch fails. The settings page and tray reflect active advertising.
+- Suppress default WebView and title-bar context menus in HShare windows. Keyboard editing and the tray menu remain available.
+
 ## HShare desktop 0.2.2 (migration build)
 
 - DTCP recognizes negotiated DFile ports, versioned media previews and native incoming text. A recipient must accept before the app displays the text.
