@@ -106,13 +106,13 @@
 }}/>
 <div class="panel" class:mica={model.Mica}>
  <h1 data-tauri-drag-region><Icon k="gear" w={20}/>{tr('设置')}</h1>
- <nav aria-label={tr('设置')}>
+ <nav class:privacy={page==='privacy'} aria-label={tr('设置')}>
   {#each pages as [id,label,glyph]}
    <button class:on={page===id} aria-pressed={page===id} onclick={()=>navigate(id)}><Icon k={glyph} w={16}/>{label}</button>
   {/each}
  </nav>
- <div class="panelbody">
-  {#key page}
+ {#key page}
+ <div class="panelbody" class:privacy={page==='privacy'}>
    {#if model?.Issue&&page==='sharing'}<div class="warning"><b>{tr('最近一次异常')}</b><div class="reason">{errorMessage(model.Issue)}</div><button onclick={()=>act('ClearIssue')}>{tr('清除记录')}</button></div>{/if}
   {#if page==='privacy'}
    <section class="group">
@@ -273,8 +273,8 @@
    {/if}
    {/key}
   {/if}
-  {/key}
  </div>
+ {/key}
  {#if busy||result}<div class="feedback" role="status">{busy?tr('正在处理…'):result}</div>{/if}
  <footer>
   <button disabled={busy||sending} onclick={()=>{listNetworks();configure('')}}>{tr('重新检测')}</button>

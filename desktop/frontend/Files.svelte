@@ -8,6 +8,8 @@
   <path d="M84 9v8a4 4 0 0 0 4 4h8M61 26h16M61 35h25"/>
  </g>
  <path d="M18 78l-6-27q-1-6 5-6h83q6 0 5 6l-6 27q-1 5-7 5H25q-6 0-7-5Z" fill="var(--surface)" stroke="currentColor" stroke-width="3"/>
+ <g class="upload">
  <circle cx="99" cy="68" r="21" fill="var(--accent)" stroke="var(--surface)" stroke-width="4"/>
  <path d="M99 77V59m-8 8 8-8 8 8" stroke="var(--ink)" stroke-width="3"/>
+ </g>
 </svg>

@@ -11,7 +11,7 @@
  const panel=new URLSearchParams(location.search).get('panel')
  let model=$state.raw<Model>(), target=$state(''), text=$state(''), writing=$state(false), sending=$state(false), problem=$state(''), notice=$state('')
  let radio=$derived(model?.Radio),conflict=$derived(!!model?.Check.Conflicts?.length)
- let busy=$derived(!!model?.Working),scanning=$state(false)
+ let busy=$derived(!!model?.Working),scanning=$state(false),dragging=$state(false)
  let mode=$derived(radioMode(radio)),current=$derived(currentStatus(model))
  function openPanel(page:string){act('OpenPanel',page)}
  async function scan(){
@@ -29,8 +29,16 @@
   if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='o'){e.preventDefault();act(e.shiftKey?'ChooseFolder':'Choose')}
   if((e.ctrlKey||e.metaKey)&&e.key==='Enter'){e.preventDefault();if(writing?text.trim():files.length)send()}
  }
+ function focusDialog(node:HTMLElement){
+  const previous=document.activeElement
+  node.querySelector('button')?.focus({preventScroll:true})
+  return {destroy(){
+   if(previous instanceof HTMLElement)queueMicrotask(()=>previous.focus({preventScroll:true}))
+  }}
+ }
  let files=$derived(model?.Files??[]), peers=$derived(model?.Peers??[]), tasks=$derived((model?.Tasks??[]).slice().reverse())
  let active=$derived(peers.find(p=>p.Key===target)), request=$derived(model?.Requests?.[0])
+ let showDrop=$derived(dragging&&!sending&&!busy&&!request&&!model?.Message)
  let folders=$derived(files.filter(f=>f.Directory).length)
  let total=$derived(files.reduce((n,f)=>n+f.Size,0))
  const states:Record<string,string>={done:tr('已完成'),running:tr('传输中'),accepted:tr('已接受'),pending:tr('等待确认'),rejected:tr('已拒绝'),error:tr('失败'),canceled:tr('已取消')}
@@ -74,9 +82,12 @@
   const clean=Events.On('refresh',refresh)
   refresh()
   if(panel)return clean
-  const dropped=Events.On('files-added',()=>{writing=false;refresh()})
+  const enter=Events.On('tauri://drag-enter',()=>dragging=true)
+  const leave=Events.On('tauri://drag-leave',()=>dragging=false)
+  const drop=Events.On('tauri://drag-drop',()=>dragging=false)
+  const dropped=Events.On('files-added',()=>{dragging=false;writing=false;refresh()})
   const err=Events.On('problem',e=>fail(e.data))
-  return ()=>{dropped();clean();err();clearTimeout(timer)}
+  return ()=>{enter();leave();drop();dropped();clean();err();clearTimeout(timer)}
  })
  function size(n:number){return n>=1073741824?(n/1073741824).toFixed(2)+' GB':n>=1048576?(n/1048576).toFixed(1)+' MB':n>=1024?(n/1024).toFixed(1)+' KB':n+' B'}
 </script>
@@ -89,7 +100,7 @@
 <div class="shell" class:mica={model?.Mica} inert={!!request||!!model?.Message}>
  <header>
   <div class="brand" data-tauri-drag-region><img src={logo} draggable="false" width="29" height="29" alt=""/>HShare</div>
-   <nav class="modes" aria-label={tr('发送内容')}>
+   <nav class="modes" class:writing aria-label={tr('发送内容')}>
     <button class="pivot" class:on={!writing} aria-pressed={!writing} onclick={()=>writing=false} disabled={sending}><Icon k="file" w={17}/>{tr('文件')}</button>
     <button class="pivot" class:on={writing} aria-pressed={writing} onclick={()=>writing=true} disabled={sending||!!model?.LAN} title={model?.LAN?tr('同 WLAN 仅支持文件传输'):tr('文字')}><Icon k="text" w={17}/>{tr('文字')}</button>
    </nav>
@@ -135,7 +146,10 @@
  </aside>
  <main>
   <div class="compose" class:sending>
-  <section class="editor" data-file-drop-target="true">
+  <section class="editor">
+   {#if showDrop}
+    <div class="drop-overlay" role="status"><Icon k="folder" w={40}/><strong>{tr('松开以添加文件或文件夹')}</strong></div>
+   {/if}
    {#if writing}
     <textarea aria-label={tr('要发送的文字')} placeholder={tr('输入或粘贴文字…')} bind:value={text} maxlength="16000" disabled={sending}></textarea>
    {:else if !files.length}
@@ -156,8 +170,8 @@
      <button class="flat" disabled={sending} onclick={()=>act('ClearFiles')}>{tr('清空')}</button>
     </div>
     <div class="list">
-     {#each files as f (f.ID)}
-      <div class="row"><Icon k={f.Directory?'folder':'file'} w={20}/><span class="detail"><b title={f.Name}>{f.Name}</b></span><small>{f.Directory?tr('发送为 ZIP'):size(f.Size)}</small>
+     {#each files as f,i (f.ID)}
+      <div class="row" class:arriving={i<12}><Icon k={f.Directory?'folder':'file'} w={20}/><span class="detail"><b title={f.Name}>{f.Name}</b></span><small>{f.Directory?tr('发送为 ZIP'):size(f.Size)}</small>
        <button class="flat square" aria-label={tr('移除')+' '+f.Name} title={tr('移除')} disabled={sending} onclick={()=>act('Remove',f.ID)}><Icon k="x" w={16}/></button>
       </div>
      {/each}
@@ -197,14 +211,16 @@
  </main>
 </div>
 {#if request}
- <div class="veil"><div class="modal" role="dialog" aria-modal="true" aria-label={tr('接收请求')}>
+ {#key request.ID}
+ <div class="veil"><div class="modal" use:focusDialog role="dialog" aria-modal="true" aria-label={tr('接收请求')}>
   <h2>{incoming(request.Peer,request.Kind)}</h2>
   {#if request.Files?.length}<p class="message">{request.Files.join(separator)} · {size(request.Size)}</p>{/if}
   {#if request.ID.startsWith('hr:')}<p>{tr('来自局域网。请核对发送设备和文件数量，仅接收你正在等待的文件。')}</p>{/if}
   <footer><button onclick={()=>act('Decide',request.ID,false)}>{tr('拒绝')}</button><button class="primary" onclick={()=>act('Decide',request.ID,true)}>{tr('接收')}</button></footer>
  </div></div>
+ {/key}
 {:else if model?.Message}
- <div class="veil"><div class="modal" role="dialog" aria-modal="true" aria-label={tr('收到文字')}>
+ <div class="veil"><div class="modal" use:focusDialog role="dialog" aria-modal="true" aria-label={tr('收到文字')}>
   <h2>{tr('收到文字')}</h2><p class="message">{model.Message}</p>
   <footer><button onclick={()=>act('Dismiss')}>{tr('关闭')}</button><button class="primary" onclick={copyMessage}>{tr('复制文字')}</button></footer>
  </div></div>

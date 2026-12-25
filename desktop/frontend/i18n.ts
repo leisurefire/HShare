@@ -61,6 +61,7 @@ const english={
   "输入或粘贴文字…": "Type or paste text…",
   "点击选择文件": "Choose files",
   "拖放文件或文件夹到这里": "Drop files or folders here",
+  "松开以添加文件或文件夹": "Release to add files or folders",
   "选择文件": "Choose files",
   "选择文件夹": "Choose folders",
   "发送时，每个文件夹会自动打包为一个 ZIP": "Each folder is sent as a separate ZIP file.",
