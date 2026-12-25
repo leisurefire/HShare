@@ -40,6 +40,34 @@ fn merge(target: &mut Value, patch: Value) {
     }
 }
 
+// Bridge::adv_start drops failed GATT registrations before returning. Allow
+// Windows to reclaim the controller before creating a new FE35 provider. A
+// retry with less service data cannot resolve controller ownership.
+fn start_winrt(
+    from_intel: bool,
+    mut start: impl FnMut() -> Result<Value, String>,
+    sleep: impl FnOnce(std::time::Duration),
+) -> Result<Value, String> {
+    match start() {
+        Err(e)
+            if matches!(
+                e.as_str(),
+                "GATT Aborted"
+                    | "GATT Aborted (ResourceInUse)"
+                    | "FE35 service creation: ResourceInUse"
+            ) =>
+        {
+            sleep(std::time::Duration::from_millis(if from_intel {
+                3000
+            } else {
+                1000
+            }));
+            start()
+        }
+        result => result,
+    }
+}
+
 pub struct Session {
     host: Host,
     bridge: Bridge,
@@ -283,7 +311,16 @@ impl Session {
         // Stop the previous publisher before trying another. A stale callback
         // must not make the previous profile appear live during a switch.
         self.status.lock().unwrap()["adv_generation"] = Value::Null;
-        let result = match start(&request) {
+        let first = if backend == "winrt" {
+            start_winrt(
+                previous["backend_used"] == "intel-ioctl",
+                || start(&request),
+                thread::sleep,
+            )
+        } else {
+            start(&request)
+        };
+        let result = match first {
             Err(first)
                 if backend == "winrt"
                     && matches!(mode.as_str(), "compat" | "single-legacy")
@@ -572,6 +609,50 @@ fn with_temporary_profile(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn retry_transient_registration_before_downgrading_or_rolling_back() {
+        for reason in [
+            "GATT Aborted",
+            "GATT Aborted (ResourceInUse)",
+            "FE35 service creation: ResourceInUse",
+        ] {
+            let mut attempts = 0;
+            let outcome = start_winrt(
+                true,
+                || {
+                    attempts += 1;
+                    if attempts == 1 {
+                        Err(reason.into())
+                    } else {
+                        Ok(json!("ready"))
+                    }
+                },
+                |gap| assert!(gap.as_secs() >= 3),
+            );
+            assert_eq!(outcome, Ok(json!("ready")));
+            assert_eq!(attempts, 2);
+        }
+        for reason in [
+            "GATT Aborted (DisabledByPolicy)",
+            "Cannot confirm Bluetooth advertising stopped",
+        ] {
+            assert_eq!(
+                start_winrt(true, || Err(reason.into()), |_| panic!("permanent failure")),
+                Err(reason.into())
+            );
+        }
+        let mut attempts = 0;
+        assert!(start_winrt(
+            true,
+            || {
+                attempts += 1;
+                Err("GATT Aborted".into())
+            },
+            |_| {}
+        )
+        .is_err());
+        assert_eq!(attempts, 2);
+    }
     #[test]
     #[ignore = "Requires an idle Windows Bluetooth adapter. Briefly advertises a test identity."]
     fn windows_radio_switch_smoke() -> Result<(), String> {
