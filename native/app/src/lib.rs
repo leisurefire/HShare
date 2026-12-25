@@ -269,13 +269,20 @@ impl Core {
         self.set("dfile_port", self.config()["dfile"].clone());
         self.resume_discovery()?;
         if cfg["ble"] == true {
-            match Session::start(self.host()) {
-                Ok(r) => *self.session.lock().unwrap() = Some(r),
-                Err(e) => self.event("error", json!(e)),
-            }
+            self.start_radio();
         }
         self.mark();
         Ok(())
+    }
+    #[cfg(debug_assertions)]
+    pub fn test_radio_only(self: &Arc<Self>) {
+        self.start_radio()
+    }
+    fn start_radio(self: &Arc<Self>) {
+        match Session::start(self.host()) {
+            Ok(r) => *self.session.lock().unwrap() = Some(r),
+            Err(e) => self.event("error", json!(e)),
+        }
     }
     fn resume_discovery(self: &Arc<Self>) -> Result<()> {
         let mut discovery = self.discovery.lock().unwrap();

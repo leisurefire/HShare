@@ -134,7 +134,7 @@ impl Desktop {
         let files:Vec<_>=self.selection.lock().unwrap().iter().map(|item|json!({"ID":item.id,"Name":item.file.name,"Size":item.file.size,"Directory":item.directory})).collect();
         let state = json!({"Alias":p.alias,"ShareNickname":p.share_nickname,"Name":p.device,"Folder":p.folder,
             "AlwaysAllow":c["auto_accept"],"RespectFullscreen":self.respect.load(Ordering::Acquire),"Invisible":c["hidden"],
-            "Preference":c["choice"],"Check":*self.check.lock().unwrap(),"Radio":radio,"Bluetooth":radio["enabled"]==true,
+            "Preference":c["choice"],"NextPreference":c["next_choice"],"Check":*self.check.lock().unwrap(),"Radio":radio,"Bluetooth":radio["enabled"]==true,
             "Ready":self.ready.load(Ordering::Acquire),"Failure":*self.failure.lock().unwrap(),"Mica":shell::mica(),
             "Tasks":self.core.tasks(),"Files":files,"Requests":requests});
         if let Value::Object(fields) = state {
@@ -343,6 +343,14 @@ impl Desktop {
                         }
                     }
                     "DiscoverNow" => self.core.discover()?,
+                    "SaveStartupDiscovery" => {
+                        let mode = arg(0);
+                        if !matches!(mode, "winrt" | "winrt-compat" | "winrt-compact") {
+                            return Err(tr("不支持的发现模式", "Unsupported discovery mode").into());
+                        }
+                        profile::atomic(&self.dir, "discovery.txt", mode.as_bytes())?;
+                        self.core.set("next_choice", json!(mode))
+                    }
                     "SetDiscovery" => {
                         let mode = arg(0);
                         if !MODES.contains(&mode) {
@@ -359,7 +367,8 @@ impl Desktop {
                             .into());
                         }
                         self.core.switch(mode, conflict)?;
-                        profile::atomic(&self.dir, "discovery.txt", mode.as_bytes())?
+                        profile::atomic(&self.dir, "discovery.txt", mode.as_bytes())?;
+                        self.core.set("next_choice", Value::Null)
                     }
                     _ => return Err(format!("Unknown desktop command {name}")),
                 }
@@ -372,7 +381,12 @@ impl Desktop {
 #[tauri::command]
 async fn desktop(window: WebviewWindow, name: String, args: Vec<Value>) -> Result<Value> {
     #[cfg(debug_assertions)]
-    if name == "SmokeResult" && env::args().nth(1).as_deref() == Some("--test-webview") {
+    if name == "SmokeResult"
+        && matches!(
+            env::args().nth(1).as_deref(),
+            Some("--test-webview" | "--test-radio-ui")
+        )
+    {
         let ok = args.first() == Some(&Value::Bool(true));
         eprintln!("WebView2 check: {args:?}");
         window.app_handle().exit(if ok { 0 } else { 1 });
@@ -593,6 +607,10 @@ fn updates(app: AppHandle, d: Arc<Desktop>, line: tauri::menu::MenuItem<tauri::W
 
 fn main() {
     #[cfg(debug_assertions)]
+    if env::args().nth(1).as_deref() == Some("--test-radio-ui") {
+        return test_radio_ui();
+    }
+    #[cfg(debug_assertions)]
     if env::args().nth(1).as_deref() == Some("--test-webview") {
         return test_webview();
     }
@@ -637,6 +655,47 @@ fn main() {
             let d = app.state::<Arc<Desktop>>();
             d.quit.store(true, Ordering::Release);
             d.core.shutdown()
+        }
+    });
+}
+
+#[cfg(debug_assertions)]
+fn test_radio_ui() {
+    let app = tauri::Builder::default()
+        .invoke_handler(tauri::generate_handler![desktop])
+        .setup(|app| {
+            let d = Arc::new(Desktop::new());
+            assert!(d.dir.join("test-radio-only").is_file());
+            d.inspect();
+            d.core.set("summary", json!("1f2b4709194e"));
+            d.core.set("auto_accept", json!(false));
+            let start = d.clone();
+            thread::spawn(move || start.core.test_radio_only())
+                .join()
+                .unwrap();
+            d.ready.store(true, Ordering::Release);
+            app.manage(d.clone());
+            let w = create_window(app.handle(), "sharing", false)?;
+            let handle = app.handle().clone();
+            thread::spawn(move || {
+                for i in 0..1800 {
+                    thread::sleep(Duration::from_millis(80));
+                    if d.core.dirty.swap(false, Ordering::AcqRel) {
+                        let _ = handle.emit("refresh", ());
+                    }
+                    if i % 10 == 0 {
+                        let _ = w.eval(include_str!("radio_test.js"));
+                    }
+                }
+                handle.exit(2);
+            });
+            Ok(())
+        })
+        .build(tauri::generate_context!())
+        .expect("Webview test setup");
+    app.run(|app, e| {
+        if matches!(e, tauri::RunEvent::Exit) {
+            app.state::<Arc<Desktop>>().core.shutdown();
         }
     });
 }

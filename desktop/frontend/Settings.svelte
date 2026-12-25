@@ -76,6 +76,10 @@
   const id=requested||model.Preference
   return ['auto','winrt','winrt-compat','winrt-compact',...detected].includes(id)?id:'winrt-compat'
  })
+ let pendingMode=$derived(page==='sharing'&&!lanSelected&&!model.LAN&&requested!==''&&selection!==model.Preference)
+ let applying=$state('')
+ let failedMode=$state('')
+ let blocked=$derived(busy||sending||model.Invisible||!selection||(conflict&&detected.includes(selection)))
  onMount(()=>{
   navigate(initialPage)
   listNetworks()
@@ -87,14 +91,27 @@
   openingServices=true
   try{await act('OpenServices')}finally{openingServices=false}
  }
+ async function saveStartup(){
+  if(!failedMode||busy)return
+  busy=true
+  try{
+   await call('SaveStartupDiscovery',failedMode)
+   failedMode='';result=''
+  }catch(e){fail(e)}
+  finally{await refresh();busy=false}
+ }
  async function configure(mode:string,quiet=false){
-  busy=true;result=''
+  if(busy)return
+  busy=true;result='';applying=mode;failedMode=''
   try{
    if(mode)await call('SetDiscovery',mode)
    else await call('Recheck')
    result=mode?tr('已应用并记住选择'):quiet?'':tr('已重新检测')
-  }catch(e){fail(e)}
-  finally{await refresh();if(mode)requested='';busy=false}
+  }catch(e){
+   fail(e)
+   if(mode.startsWith('winrt'))failedMode=mode
+  }
+  finally{await refresh();if(mode)requested='';applying='';busy=false}
  }
 
 </script>
@@ -108,7 +125,7 @@
  <h1 data-tauri-drag-region><Icon k="gear" w={20}/>{tr('设置')}</h1>
  <nav class:privacy={page==='privacy'} aria-label={tr('设置')}>
   {#each pages as [id,label,glyph]}
-   <button class:on={page===id} aria-pressed={page===id} onclick={()=>navigate(id)}><Icon k={glyph} w={16}/>{label}</button>
+   <button disabled={!!applying} class:on={page===id} aria-pressed={page===id} onclick={()=>navigate(id)}><Icon k={glyph} w={16}/>{label}</button>
   {/each}
  </nav>
  {#key page}
@@ -217,7 +234,7 @@
    {/if}
    <div class="choice">
     <label for="broadcast">{tr('蓝牙广播方式')}</label>
-    <select id="broadcast" value={selection} onchange={e=>requested=e.currentTarget.value} disabled={busy||sending}>
+    <select id="broadcast" value={selection} onchange={e=>{requested=e.currentTarget.value;result='';failedMode=''}} disabled={busy||sending}>
      <option value="auto">{tr('自动选择（含增强）')}</option>
      {#each detected as id}<option value={id}>{labels[id]}</option>{/each}
      <option value="winrt-compat">{tr('Windows 兼容（实验）')}</option>
@@ -226,7 +243,13 @@
     </select>
    </div>
    <p>{model?.Invisible?tr('请先切回所有人可发现，再更改广播方式。'):hints[selection]}</p>
-   <div class="line"><small>{tr('蓝牙查找')} · {scans[radio?.scan_status]||radio?.scan_status||tr('未就绪')}</small><button class="primary" disabled={busy||sending||model?.Invisible||!selection||(conflict&&detected.includes(selection))} onclick={()=>configure(selection)}>{selection===model?.Preference?tr('重新启用'):tr('应用')}</button></div>
+   <div class="line"><small>{tr('蓝牙查找')} · {scans[radio?.scan_status]||radio?.scan_status||tr('未就绪')}</small><button class="primary" disabled={blocked} onclick={()=>configure(selection)}>{selection===model?.Preference?tr('重新启用'):tr('应用')}</button></div>
+   {#if !busy&&failedMode&&radio?.discovery_note&&model.NextPreference!==failedMode}
+    <button disabled={sending} onclick={saveStartup}>{tr('下次启动使用')} · {labels[failedMode]}</button>
+   {/if}
+   {#if model.NextPreference}
+    <p>{tr('下次启动使用')} · {labels[model.NextPreference]} · {tr('请从托盘退出 HShare 后重新打开。')}</p>
+   {/if}
    {#if radio?.gatt_error}<p class="warning">{radio.gatt_error}</p>{/if}
    {#if radio?.gatt_reduced}<p>{tr('已减少接收服务的附加数据，主广播仍在运行。')}</p>{/if}
    {#if radio?.discovery_note}<p>{tr('详见下方广播诊断信息。')}</p>{/if}
@@ -276,14 +299,18 @@
   {/if}
  </div>
  {/key}
- {#if busy||result}<div class="feedback" role="status">{busy?tr('正在处理…'):result}</div>{/if}
+ {#if busy||result}<div class="feedback" role="status">{applying?tr('正在切换广播方式…'):busy?tr('正在处理…'):result}</div>{/if}
  <footer>
   <button disabled={busy||sending} onclick={()=>{listNetworks();configure('')}}>{tr('重新检测')}</button>
   {#if switching}
    <button class="primary" disabled={busy||sending||!model.Ready||(lanSelected&&(!adapters.length||model.Invisible))}
     onclick={()=>switchLAN(lanSelected?adapters:[])}>{lanSelected?tr('切换到同 WLAN'):tr('切换到 WLAN 直连')}</button>
   {:else}
-   <button class="primary" onclick={()=>Window.Close()}>{tr('完成')}</button>
+   {#if pendingMode}
+    <button class="primary" disabled={blocked} onclick={()=>configure(selection)}>{tr('应用广播方式')}</button>
+   {:else}
+    <button class="primary" disabled={!!applying} onclick={()=>Window.Close()}>{tr('完成')}</button>
+   {/if}
   {/if}
  </footer>
 </div>
