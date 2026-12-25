@@ -73,7 +73,7 @@ pub async fn receive<A, F>(
     progress: impl FnMut(u64, u64),
 ) -> io::Result<Option<Vec<PathBuf>>>
 where
-    A: FnOnce(usize, u64) -> F,
+    A: FnOnce(usize, u64, serde_json::Value) -> F,
     F: Future<Output = bool>,
 {
     stream.set_nodelay(true)?;
@@ -94,7 +94,7 @@ where
     }
     let accepted = fits
         && tokio::select! {
-            yes = ask(offer.count, offer.total) => yes,
+            yes = ask(offer.count, offer.total, offer.extensions.clone()) => yes,
             // The phone's user can give up before anyone here answered.
             _ = gone(&mut inputs, &session) => return Ok(None),
             _ = &mut stop => false,
@@ -102,6 +102,9 @@ where
     if !accepted {
         let no = session.app(&word(1, "user_reject"), 5);
         write(&mut control, &no).await?;
+        if !fits {
+            return Err(bad("insufficient storage space"));
+        }
         return Ok(None);
     }
     let yes = session.app(&word(1, "user_confirm"), 0);

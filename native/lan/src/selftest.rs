@@ -46,7 +46,8 @@ pub async fn run() -> io::Result<()> {
                 &rx,
                 stream,
                 pending(),
-                |count, size| async move {
+                |count, size, extensions| async move {
+                    assert!(extensions.is_object());
                     assert_eq!((count, size), (2, 100006));
                     accept
                 },

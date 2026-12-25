@@ -98,6 +98,7 @@ pub async fn connect(stream: &mut TcpStream, me: &Identity) -> io::Result<Sessio
 #[derive(Debug)]
 pub struct Offer {
     pub desktop_sender: bool,
+    pub extensions: Value,
     pub count: usize,
     pub total: u64,
 }
@@ -163,9 +164,26 @@ pub async fn accept(stream: &mut TcpStream, me: &Identity) -> io::Result<(Sessio
     if !(1..=crate::dfile::MAX_FILES).contains(&count) {
         return Err(bad("unsupported number of files"));
     }
+    // The names arrive after acceptance. Only use the bounded histogram for the prompt.
+    let extensions = field(&fields, 7)
+        .filter(|b| b.len() <= 16 * 1024)
+        .and_then(|b| serde_json::from_slice::<BTreeMap<String, u32>>(b).ok())
+        .filter(|map| {
+            map.iter().all(|(key, n)| key.len() <= 32 && *n > 0)
+                && map.values().map(|n| u64::from(*n)).sum::<u64>() == count as u64
+        })
+        .map(|map| json!(map))
+        .unwrap_or_else(|| {
+            if number(1) == Some(1) {
+                json!({".jpg":count})
+            } else {
+                Value::Null
+            }
+        });
     Ok((
         session,
         Offer {
+            extensions,
             count,
             total,
             desktop_sender,

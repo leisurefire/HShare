@@ -64,11 +64,11 @@ impl Host {
             phone: endpoints.1,
             folder: &self.folder,
         };
-        let ask = |count: usize, total: u64| async move {
+        let ask = |count: usize, total: u64, extensions: Value| async move {
             self.events.emit(
                 "asked",
                 json!({"id":id,"sender":sender,"model":"Huawei","waits":true,"contact":false,"total":total,
-        "files":vec![json!({"name":"","type":""});count.min(999)]}),
+        "count":count,"extensions":extensions}),
             );
             matches!(timeout(Duration::from_secs(45), answer).await, Ok(Ok(true)))
         };
