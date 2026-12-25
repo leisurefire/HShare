@@ -86,6 +86,8 @@ pub(crate) struct Advertising {
     driver: Option<oem::Driver>,
     service: Option<gatt::Server>,
     registered: bool,
+    winrt_after: Option<std::time::Instant>,
+    gatt_listener: Option<i64>,
     publishers: Vec<BluetoothLEAdvertisementPublisher>,
     generation: Arc<AtomicU64>,
 }
@@ -98,6 +100,12 @@ impl Advertising {
             if let Err(e) = driver.stop() {
                 failures.push(e.to_string())
             } else {
+                if driver.is_intel() {
+                    // The controller still owns the previous sets briefly after release.
+                    // Starting GATT inside that window can leave it Aborted indefinitely.
+                    self.winrt_after =
+                        Some(std::time::Instant::now() + Duration::from_millis(2500));
+                }
                 self.driver = None
             }
         }
@@ -108,12 +116,37 @@ impl Advertising {
                 true
             }
         });
-        if !keep && self.registered {
-            if let Some(s) = self.service.as_ref() {
-                match s.provider.StopAdvertising() {
-                    Ok(()) => self.registered = false,
-                    Err(e) => failures.push(e.to_string()),
+        if !keep {
+            if let Some(s) = &self.service {
+                let provider = &s.provider;
+                if self.registered {
+                    if let Err(e) = provider.StopAdvertising() {
+                        let state = provider.AdvertisementStatus()?;
+                        if matches!(
+                            state,
+                            GattServiceProviderAdvertisementStatus::Aborted
+                                | GattServiceProviderAdvertisementStatus::Stopped
+                        ) {
+                            self.registered = false;
+                        } else {
+                            failures.push(e.to_string());
+                        }
+                    } else {
+                        // WinRT may keep returning Started after a successful stop.
+                        // A second StopAdvertising on this handle fails with E_ILLEGAL_METHOD_CALL.
+                        self.registered = false;
+                    }
                 }
+                if !self.registered {
+                    if let Some(token) = self.gatt_listener.take() {
+                        let _ = provider.RemoveAdvertisementStatusChanged(token);
+                    }
+                }
+            }
+            if !self.registered {
+                // A provider that aborted can keep returning Aborted across starts.
+                // Drop its characteristics and handlers before registering FE35 again.
+                self.service = None;
             }
         }
         ensure!(
@@ -154,7 +187,13 @@ impl Advertising {
             name => name,
         };
         let enhanced = backend != "winrt";
-        let mut result = json!({"backend_used":backend});
+        if !enhanced {
+            if let Some(until) = self.winrt_after.take() {
+                thread::sleep(until.saturating_duration_since(std::time::Instant::now()));
+            }
+        }
+        let current = self.generation.load(Ordering::Acquire);
+        let mut result = json!({"backend_used":backend,"adv_generation":current});
         if !enhanced && req.backend == "auto-oem" {
             result["fallback_reason"] = "no OEM BT multi-adv driver detected".into();
         }
@@ -171,26 +210,57 @@ impl Advertising {
                 params.SetServiceData(&buf(&req.gatt_service_data)?)?;
                 result["gatt_svc_len"] = req.gatt_service_data.len().into();
             }
+            let events = tx.clone();
+            let epoch = self.generation.clone();
+            let (ready, rx) = mpsc::channel();
+            let handler = TypedEventHandler::<
+                GattServiceProvider,
+                GattServiceProviderAdvertisementStatusChangedEventArgs,
+            >::new(move |_, args| {
+                if let Some(e) = args
+                    .as_ref()
+                    .filter(|_| epoch.load(Ordering::Acquire) == current)
+                {
+                    let status = gatt::gatt_state(e.Status()?);
+                    let error = bt_error(e.Error()?.0);
+                    let _ = ready.send((status, error));
+                    if visible || status == "Aborted" {
+                        let _=events.send(Event::Status(json!({"adv_generation":current,"gatt_status":status,"gatt_error":error})));
+                    }
+                }
+                Ok(())
+            });
+            self.gatt_listener = Some(provider.AdvertisementStatusChanged(&handler)?);
             provider.StartAdvertisingWithParameters(&params)?;
             self.registered = true;
+            let mut status = gatt::gatt_state(provider.AdvertisementStatus()?);
+            let mut error = "Success";
             if visible {
-                for _ in 0..48 {
-                    if matches!(
-                        provider.AdvertisementStatus()?,
-                        GattServiceProviderAdvertisementStatus::Started
-                            | GattServiceProviderAdvertisementStatus::Aborted
-                    ) {
+                let until = std::time::Instant::now() + Duration::from_millis(1500);
+                // On Intel, WinRT reports Aborted(Success), then partial data,
+                // then Started. Only treat the settled state as authoritative.
+                while status != "Started" {
+                    let wait = until.saturating_duration_since(std::time::Instant::now());
+                    if wait.is_zero() {
                         break;
                     }
-                    thread::sleep(Duration::from_millis(25))
+                    match rx.recv_timeout(wait) {
+                        Ok((state, reason)) => {
+                            status = state;
+                            error = reason;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                status = gatt::gatt_state(provider.AdvertisementStatus()?);
+                if !matches!(status, "Started" | "StartedWithoutAllAdvertisementData") {
+                    if error == "Success" {
+                        bail!("GATT {status}")
+                    }
+                    bail!("GATT {status} ({error})")
                 }
             }
-            result["gatt_status"] = if visible {
-                gatt::gatt_state(provider.AdvertisementStatus()?)
-            } else {
-                "Registered"
-            }
-            .into();
+            result["gatt_status"] = if visible { status } else { "Registered" }.into();
             result["gatt_discoverable"] = visible.into();
         }
         if enhanced {
@@ -237,7 +307,9 @@ impl Advertising {
                         .unwrap_or("Unknown");
                         let status = format!("{name}({})", bt_error(e.Error()?.0));
                         if primary && epoch.load(Ordering::Acquire) == current {
-                            let _ = events.send(Event::Status(json!({"publish_status":status})));
+                            let _ = events.send(Event::Status(
+                                json!({"publish_status":status,"adv_generation":current}),
+                            ));
                         }
                         if matches!(
                             state,
@@ -265,9 +337,7 @@ impl Advertising {
                 &req.single_svc_data
             };
             let mut status = publish(&req.mfg_data, svc, false, 1500, true);
-            if !req.compatibility.is_empty()
-                && !status.as_ref().is_ok_and(|s| s.starts_with("Started("))
-            {
+            if !svc.is_empty() && !status.as_ref().is_ok_and(|s| s.starts_with("Started(")) {
                 status = publish(&req.mfg_data, &[], false, 1500, true);
             }
             let primary = status?;

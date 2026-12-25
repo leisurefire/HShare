@@ -56,17 +56,6 @@ pub fn slots(status: &Value, backend: &str) -> usize {
 pub fn validate(ui: Ui, backend: &str, profile: &str, status: &Value) -> Result<(), String> {
     let gatt = text(status, "gatt_status");
     let err = text(status, "gatt_error");
-    if profile == "gatt-0e-pure" {
-        if status["backend_used"] != "winrt" || gatt != "Started" || !err.is_empty() {
-            return Err(ui
-                .t(
-                    "系统无法完整发布 GATT 设备标识",
-                    "Windows could not publish the full GATT identifier.",
-                )
-                .into());
-        }
-        return Ok(());
-    }
     if status["backend_used"] != backend {
         return Err(format!("{} {backend}", ui.t("未能启用", "Cannot enable")));
     }
@@ -106,6 +95,81 @@ pub fn validate(ui: Ui, backend: &str, profile: &str, status: &Value) -> Result<
             .into());
     }
     Ok(())
+}
+
+pub fn ready(r: &Value) -> bool {
+    let backend = text(r, "backend_used");
+    if backend.is_empty() || r["stop_unconfirmed"] == true || !text(r, "gatt_error").is_empty() {
+        return false;
+    }
+    let gatt = text(r, "gatt_status");
+    if backend == "winrt" {
+        matches!(gatt, "Started" | "StartedWithoutAllAdvertisementData")
+            && text(r, "publish_status").starts_with("Started(")
+    } else {
+        matches!(
+            gatt,
+            "Registered" | "Started" | "StartedWithoutAllAdvertisementData"
+        ) && r["slots"].as_u64().unwrap_or_default() > 0
+    }
+}
+
+// Manual changes must either activate the selected profile or report failure.
+// Startup and "auto" may choose another backend.
+pub fn apply(
+    ui: Ui,
+    choice: &str,
+    radio: &Value,
+    conflict: bool,
+    mut start: impl FnMut(&str, &str) -> Result<Value, String>,
+) -> (String, Result<(), String>) {
+    let requested = match choice {
+        "auto" => return run(ui, choice, radio, conflict, start),
+        "winrt" => ("winrt", "single-legacy"),
+        "winrt-compat" => ("winrt", "compat"),
+        "winrt-compact" => ("winrt", "compact"),
+        id if !conflict
+            && OEM
+                .iter()
+                .any(|&(k, vendor, key)| k == id && available(radio, vendor, key)) =>
+        {
+            (id, "single-legacy")
+        }
+        _ => {
+            return (
+                String::new(),
+                Err(ui
+                    .t(
+                        "当前适配器无法启用此广播方式",
+                        "Advertising mode unavailable on this adapter.",
+                    )
+                    .into()),
+            )
+        }
+    };
+    let mut attempt = |backend: &str, mode: &str| {
+        start(backend, mode).and_then(|s| validate(ui, backend, mode, &s))
+    };
+    let Err(error) = attempt(requested.0, requested.1) else {
+        return (String::new(), Ok(()));
+    };
+    let mut note = error;
+    if ready(radio) {
+        let backend = text(radio, "backend_used");
+        if !conflict || backend == "winrt" {
+            match attempt(backend, text(radio, "adv_mode")) {
+                Ok(()) => note.push_str(ui.t(
+                    "。已恢复原广播方式。",
+                    ". Restored previous advertising mode.",
+                )),
+                Err(reason) => note.push_str(&format!(
+                    " · {} {reason}",
+                    ui.t("原广播也未能恢复", "Could not restore advertising")
+                )),
+            }
+        }
+    }
+    (note.clone(), Err(note))
 }
 
 // A saved vendor preference can fall back to Windows. Only "auto"
@@ -156,11 +220,7 @@ pub fn run(
                     );
                 }
             }
-            order.extend([
-                ("winrt", "compat"),
-                ("winrt", "single-legacy"),
-                ("winrt", "gatt-0e-pure"),
-            ]);
+            order.extend([("winrt", "compat"), ("winrt", "single-legacy")]);
         }
     }
     let mut first = None;
@@ -168,15 +228,6 @@ pub fn run(
         let attempt = start(backend, mode).and_then(|status| validate(ui, backend, mode, &status));
         match attempt {
             Ok(()) => {
-                if mode == "gatt-0e-pure" {
-                    notes.push(
-                        ui.t(
-                            "仅 GATT 服务在广播，手机可能无法识别",
-                            "Only GATT is advertising. Your phone may not detect this PC.",
-                        )
-                        .to_owned(),
-                    );
-                }
                 return (notes.join(ui.t("。", ". ")), Ok(()));
             }
             Err(err) => {
@@ -239,14 +290,14 @@ mod tests {
                 &intel,
                 false,
                 "publisher",
-                "compat single-legacy gatt-0e-pure",
+                "compat single-legacy",
             ),
             (
                 "auto",
                 &intel,
                 false,
                 "all",
-                "intel-ioctl compat single-legacy gatt-0e-pure",
+                "intel-ioctl compat single-legacy",
             ),
             ("invalid", &intel, false, "invalid", ""),
         ] {
@@ -270,9 +321,41 @@ mod tests {
                 Ok(status)
             });
             assert_eq!(calls.join(" "), want);
-            assert_eq!(res.is_err(), matches!(fail, "all" | "invalid"));
+            assert_eq!(
+                res.is_err(),
+                matches!(fail, "all" | "invalid" | "publisher")
+            );
             assert!(calls.len() <= 1 || !note.is_empty());
         }
+    }
+    #[test]
+    fn explicit_abort_restores_active_mode_and_does_not_claim_success() {
+        let radio = json!({"backend_used":"intel-ioctl","adv_mode":"single-legacy","slots":2,"gatt_status":"Registered"});
+        let mut calls = Vec::new();
+        let (note, result) = apply(Ui(true), "winrt-compat", &radio, false, |backend, mode| {
+            calls.push((backend.to_string(), mode.to_string()));
+            if backend == "winrt" {
+                return Err("GATT Aborted (ResourceInUse)".into());
+            }
+            Ok(
+                json!({"backend_used":backend,"gatt_discoverable":false,"gatt_status":"Registered","intel_slots":[1,2]}),
+            )
+        });
+        assert!(result.is_err());
+        assert!(note.contains("ResourceInUse") && note.contains("Restored"));
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1].0, "intel-ioctl");
+        assert!(!ready(
+            &json!({"backend_used":"winrt","gatt_status":"Aborted","publish_status":"Started(Success)"})
+        ));
+        assert!(!ready(
+            &json!({"backend_used":"winrt","gatt_status":"Started","publish_status":"Stopped(Success)"})
+        ));
+        assert!(
+            apply(Ui(false), "invalid", &radio, false, |_, _| unreachable!())
+                .1
+                .is_err()
+        );
     }
     #[test]
     fn oem_without_gatt_is_rejected() {

@@ -154,7 +154,7 @@ impl Session {
                         ),
                     );
                     if let Err(e) = s.receive(stream, attempt) {
-                        s.message("error", format!("BLE incoming session: {e:#}"));
+                        s.message("transfer_error", format!("{e:#}"));
                     }
                     s.rearm();
                 });
@@ -166,6 +166,11 @@ impl Session {
                 }
                 {
                     let mut status = self.status.lock().unwrap();
+                    if !patch["adv_generation"].is_null()
+                        && patch["adv_generation"] != status["adv_generation"]
+                    {
+                        return;
+                    }
                     for k in ["scan_error", "gatt_error"] {
                         if patch[k] == "Success" {
                             patch[k] = "".into();
@@ -216,7 +221,9 @@ impl Session {
     }
 
     pub fn info(&self) -> Value {
-        self.status.lock().unwrap().clone()
+        let mut r = self.status.lock().unwrap().clone();
+        r["advertising_ready"] = json!(discovery::ready(&r));
+        r
     }
     pub fn busy(&self) -> bool {
         self.operation.try_lock().is_err()
@@ -254,7 +261,7 @@ impl Session {
         let backend = select(backend, "backend", "winrt");
         let mode = select(mode, "adv_mode", "single-legacy");
         let stack = select(stack, "stack", "dual");
-        let request = ble::advertisement(
+        let mut request = ble::advertisement(
             &(self.host.config)(),
             ble::short_id(&self.summary),
             &self.identity.public,
@@ -264,12 +271,60 @@ impl Session {
             &stack,
         )
         .map_err(|e| e.to_string())?;
-        let reply = self.bridge.adv_start(&request).map_err(|e| e.to_string())?;
+        let start = |request: &hshare_radio::AdvStartReq| {
+            let reply = self.bridge.adv_start(request).map_err(|e| e.to_string())?;
+            if matches!(mode.as_str(), "compat" | "single-legacy" | "compact")
+                && backend != "auto-oem"
+            {
+                discovery::validate(self.ui(), &backend, &mode, &reply)?;
+            }
+            Ok::<_, String>(reply)
+        };
+        // Stop the previous publisher before trying another. A stale callback
+        // must not make the previous profile appear live during a switch.
+        self.status.lock().unwrap()["adv_generation"] = Value::Null;
+        let result = match start(&request) {
+            Err(first)
+                if backend == "winrt"
+                    && matches!(mode.as_str(), "compat" | "single-legacy")
+                    && !first.contains("Cannot confirm")
+                    && !first.contains("DisabledBy") =>
+            {
+                // Some adapters reject a connectable service carrying extra
+                // bytes. Keep the FE35 service and manufacturer publisher.
+                request.gatt_service_data.clear();
+                std::thread::sleep(std::time::Duration::from_millis(180));
+                start(&request)
+                    .map(|mut reply| {
+                        reply["gatt_reduced"] = json!(true);
+                        reply
+                    })
+                    .map_err(|e| {
+                        if first == e {
+                            first
+                        } else {
+                            format!("{first} · {e}")
+                        }
+                    })
+            }
+            result => result,
+        };
+        let reply = match result {
+            Ok(reply) => reply,
+            Err(e) => {
+                let cleanup = self.stop_adv();
+                return Err(match cleanup {
+                    Ok(()) => e,
+                    Err(stop) => format!("{e} · {stop}"),
+                });
+            }
+        };
         let used = fallback(text(&reply, "backend_used"), &backend);
         merge(
             &mut self.status.lock().unwrap(),
             json!({
                 "backend":backend,"backend_used":used,"adv_mode":mode,"stack":stack,
+                "adv_generation":reply["adv_generation"],"stop_unconfirmed":false,"gatt_reduced":reply["gatt_reduced"]==true,
                 "gatt_status":text(&reply,"gatt_status"),"gatt_error":text(&reply,"gatt_error"),
                 "publish_status":text(&reply,"single_status"),"supplemental":reply["supplemental"],
                 "slots":discovery::slots(&reply,used),
@@ -305,6 +360,30 @@ impl Session {
         self.ensure_visible()?;
         self.switch_locked(choice, conflict)
     }
+    pub fn apply(&self, choice: &str, conflict: bool) -> Result<(), String> {
+        let _lock = self.lock()?;
+        self.ensure_visible()?;
+        self.refresh_radio()?;
+        let previous = self.info();
+        self.bridge.scan_stop().map_err(|e| e.to_string())?;
+        let (note, result) =
+            discovery::apply(self.ui(), choice, &previous, conflict, |backend, mode| {
+                self.start_profile(backend, mode, "dual")
+            });
+        {
+            let mut status = self.status.lock().unwrap();
+            status["discovery_note"] = note.into();
+            if let Err(e) = &result {
+                if !discovery::ready(&status) {
+                    status["gatt_error"] = json!(e);
+                }
+            }
+        }
+        if let Err(e) = self.restart_scan() {
+            self.message("error", e)
+        }
+        result
+    }
     fn switch_locked(&self, choice: &str, conflict: bool) -> Result<(), String> {
         let (note, result) = discovery::run(
             self.ui(),
@@ -336,7 +415,7 @@ impl Session {
         res.map_err(|e| e.to_string())?;
         merge(
             &mut status,
-            json!({"backend_used":"","slots":0,"supplemental":{},"publish_status":"","gatt_error":"","gatt_status":"Stopped"}),
+            json!({"adv_generation":null,"backend_used":"","adv_mode":"","slots":0,"gatt_reduced":false,"supplemental":{},"publish_status":"","gatt_error":"","gatt_status":"Stopped"}),
         );
         Ok(())
     }
@@ -423,15 +502,18 @@ impl Session {
                 .t("已切换到同 WLAN 分享", "Switched to same WLAN sharing.")
                 .into());
         }
+        self.with_send_profile(|| {
+            self.outgoing(&peer, id, files)
+                .map_err(|e| format!("{e:#}"))
+        })
+    }
+    fn with_send_profile(&self, send: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+        let ui = self.ui();
         let previous = self.info();
         let compact = previous["backend_used"] == "winrt"
             && previous["adv_mode"] == "compact"
             && !self.reception_disabled()
             && previous["stop_unconfirmed"] != true;
-        let send = || {
-            self.outgoing(&peer, id, files)
-                .map_err(|e| format!("{e:#}"))
-        };
         let result = if !compact {
             send()
         } else {
@@ -490,6 +572,79 @@ fn with_temporary_profile(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "Requires an idle Windows Bluetooth adapter. Briefly advertises a test identity."]
+    fn windows_radio_switch_smoke() -> Result<(), String> {
+        let host = Host {
+            config: Arc::new(
+                || json!({"device":"HShare Test","nickname":"HShare Test","summary":"1f2b4709194e","backend":"desktop","choice":std::env::var("HSHARE_RADIO_INITIAL").unwrap_or_else(|_|"winrt-compat".into()),"english":true}),
+            ),
+            event: Arc::new(|_, _| {}),
+            decide: Arc::new(|_| false),
+            peers: Arc::new(Vec::new),
+        };
+        let session = Session::start(host)?;
+        let check = |want: &str| -> Result<(), String> {
+            thread::sleep(std::time::Duration::from_millis(350));
+            let r = session.info();
+            let actual = if r["backend_used"] == "winrt" {
+                text(&r, "adv_mode")
+            } else {
+                text(&r, "backend_used")
+            };
+            println!("expect={want} actual={actual} ready={} gatt={} primary={} slots={} reduced={} extra={}",r["advertising_ready"],r["gatt_status"],r["publish_status"],r["slots"],r["gatt_reduced"],r["supplemental"]);
+            if actual != want || !discovery::ready(&r) {
+                return Err(format!(
+                    "inactive {want}: {} {}",
+                    r["gatt_error"], r["discovery_note"]
+                ));
+            }
+            Ok(())
+        };
+        let test = (|| -> Result<(), String> {
+            check(
+                if std::env::var("HSHARE_RADIO_INITIAL").as_deref() == Ok("intel-ioctl") {
+                    "intel-ioctl"
+                } else {
+                    "compat"
+                },
+            )?;
+            for choice in std::env::var("HSHARE_RADIO_CASES")
+                .unwrap_or_else(|_| "winrt winrt-compact winrt-compat".to_owned())
+                .split_whitespace()
+            {
+                session.apply(choice, false)?;
+                let expected = match choice {
+                    "winrt" => "single-legacy",
+                    "winrt-compact" => "compact",
+                    "winrt-compat" => "compat",
+                    s => s,
+                };
+                check(expected)?;
+                if expected == "compact" {
+                    let result = session.with_send_profile(|| {
+                        check("compat")?;
+                        Err("simulated decline".into())
+                    });
+                    if !result.is_err_and(|e| e.ends_with("simulated decline")) {
+                        return Err("temporary profile did not reach send".into());
+                    }
+                    check("compact")?;
+                }
+            }
+            session.set_hidden(true, "winrt-compat", false)?;
+            if discovery::ready(&session.info()) {
+                return Err("still advertising when hidden".into());
+            }
+            session.set_hidden(false, "winrt-compat", false)?;
+            check("compat")
+        })();
+        let stopped = session.stop_adv();
+        session.stop();
+        stopped?;
+        println!("stopped=true");
+        test
+    }
     #[test]
     fn a_rejected_offer_is_never_retried() {
         let mut modes = vec![];

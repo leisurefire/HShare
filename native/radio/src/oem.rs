@@ -651,6 +651,9 @@ impl Driver {
             interval,
         })
     }
+    pub fn is_intel(&self) -> bool {
+        matches!(self.hardware, Hardware::Intel(_))
+    }
     pub fn start(&mut self, r: &mut Value) -> Result<()> {
         let mut started = vec![];
         for (i, s) in self.slots.iter().enumerate() {
@@ -743,8 +746,10 @@ impl Driver {
                 Hardware::Intel(d) => {
                     let fid = FEATURES[i].to_le_bytes();
                     retry_transient(2, 30, || {
-                        d.send(0xffdc3a0c, &fid)
-                            .or_else(|_| d.send(0xffdc3a14, &fid))
+                        // A stopped slot can still own a controller resource.
+                        // Mirror the stop + release sequence used before allocation.
+                        let _ = d.send(0xffdc3a0c, &fid);
+                        d.send(0xffdc3a14, &fid)
                     })
                 }
                 Hardware::Realtek(d) => retry_transient(2, 30, || d.realtek(0x2234b8, &[inst])),

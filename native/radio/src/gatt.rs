@@ -403,19 +403,6 @@ impl Server {
             bt_error(r.Error()?.0)
         );
         let provider = r.ServiceProvider()?;
-        let tx1 = tx.clone();
-        provider.AdvertisementStatusChanged(&TypedEventHandler::<
-            GattServiceProvider,
-            GattServiceProviderAdvertisementStatusChangedEventArgs,
-        >::new(move |_, args| {
-            if let Some(e) = args.as_ref() {
-                let _ = tx1.send(Event::Status(json!({
-                    "gatt_status":gatt_state(e.Status()?),
-                    "gatt_error":bt_error(e.Error()?.0)
-                })));
-            }
-            Ok(())
-        }))?;
         let mut s = Self {
             provider,
             _channels: Vec::new(),
