@@ -7,6 +7,7 @@ using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
+using System.Security;
 using System.Text;
 using System.Threading;
 using System.Web.Script.Serialization;
@@ -17,6 +18,8 @@ using Windows.Devices.Bluetooth.Advertisement;
 using Windows.Devices.Bluetooth.GenericAttributeProfile;
 using Windows.Devices.WiFiDirect;
 using Windows.Foundation;
+using Windows.Networking.Connectivity;
+using Windows.Networking.NetworkOperators;
 using Windows.Security.Credentials;
 using Windows.Storage.Streams;
 
@@ -24,6 +27,7 @@ namespace HonShareWinRT
 {
     internal static class WlanNative
     {
+        private const uint WlanIntfOpcodeCurrentConnection = 7;
         private const uint WlanIntfOpcodeChannelNumber = 8;
 
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
@@ -33,6 +37,18 @@ namespace HonShareWinRT
             [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)]
             public string strInterfaceDescription;
             public uint isState; // 1 = wlan_interface_state_connected
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct WLAN_CONNECTION_PARAMETERS
+        {
+            public uint wlanConnectionMode; // 0 = wlan_connection_mode_profile
+            [MarshalAs(UnmanagedType.LPWStr)]
+            public string strProfile;
+            public IntPtr pDot11Ssid;
+            public IntPtr pDesiredBssidList;
+            public uint dot11BssType; // 1 = dot11_BSS_type_infrastructure
+            public uint dwFlags;
         }
 
         [DllImport("wlanapi.dll")]
@@ -47,8 +63,180 @@ namespace HonShareWinRT
         [DllImport("wlanapi.dll")]
         private static extern uint WlanQueryInterface(IntPtr hClientHandle, ref Guid pInterfaceGuid, uint OpCode, IntPtr pReserved, out uint pdwDataSize, out IntPtr ppData, IntPtr pWlanOpcodeValueType);
 
+        [DllImport("wlanapi.dll", CharSet = CharSet.Unicode)]
+        private static extern uint WlanSetProfile(IntPtr hClientHandle, ref Guid pInterfaceGuid, uint dwFlags, string strProfileXml, string strAllUserProfileSecurity, bool bOverwrite, IntPtr pReserved, out uint pdwReasonCode);
+
+        [DllImport("wlanapi.dll", CharSet = CharSet.Unicode)]
+        private static extern uint WlanConnect(IntPtr hClientHandle, ref Guid pInterfaceGuid, ref WLAN_CONNECTION_PARAMETERS pConnectionParameters, IntPtr pReserved);
+
+        [DllImport("wlanapi.dll")]
+        private static extern uint WlanDisconnect(IntPtr hClientHandle, ref Guid pInterfaceGuid, IntPtr pReserved);
+
+        [DllImport("wlanapi.dll", CharSet = CharSet.Unicode)]
+        private static extern uint WlanDeleteProfile(IntPtr hClientHandle, ref Guid pInterfaceGuid, string strProfileName, IntPtr pReserved);
+
         [DllImport("wlanapi.dll")]
         private static extern void WlanFreeMemory(IntPtr pMemory);
+
+        public static void ConnectGcProfile(string ssid, string passphrase, int timeoutMs, out Guid ifaceGuid, out string profileName, out string previous, out string localIp)
+        {
+            ifaceGuid = Guid.Empty;
+            profileName = "";
+            previous = "";
+            bool installed = false;
+            localIp = "";
+            if (string.IsNullOrEmpty(ssid) || string.IsNullOrEmpty(passphrase))
+                throw new ArgumentException("ssid and passphrase are required for GC connect");
+            if (timeoutMs <= 0) timeoutMs = 15000;
+
+            IntPtr handle = IntPtr.Zero;
+            IntPtr listPtr = IntPtr.Zero;
+            try
+            {
+                uint ver;
+                uint rc = WlanOpenHandle(2, IntPtr.Zero, out ver, out handle);
+                if (rc != 0) throw new Exception("WlanOpenHandle failed: " + rc);
+                rc = WlanEnumInterfaces(handle, IntPtr.Zero, out listPtr);
+                if (rc != 0 || listPtr == IntPtr.Zero) throw new Exception("WlanEnumInterfaces failed: " + rc);
+
+                int count = Marshal.ReadInt32(listPtr, 0);
+                if (count <= 0) throw new Exception("no WLAN interface available");
+
+                int infoSize = Marshal.SizeOf(typeof(WLAN_INTERFACE_INFO));
+                IntPtr cur = IntPtr.Add(listPtr, 8);
+                Guid firstGuid = Guid.Empty;
+                for (int i = 0; i < count; i++)
+                {
+                    var info = (WLAN_INTERFACE_INFO)Marshal.PtrToStructure(cur, typeof(WLAN_INTERFACE_INFO));
+                    cur = IntPtr.Add(cur, infoSize);
+                    if (firstGuid == Guid.Empty) firstGuid = info.InterfaceGuid;
+                    string desc = info.strInterfaceDescription ?? "";
+                    if (desc.IndexOf("Wi-Fi Direct", StringComparison.OrdinalIgnoreCase) < 0)
+                    {
+                        ifaceGuid = info.InterfaceGuid;
+                        if (info.isState == 1) break;
+                    }
+                }
+                if (ifaceGuid == Guid.Empty) ifaceGuid = firstGuid;
+
+                previous = CurrentProfile(handle, ifaceGuid);
+                if (previous == null) throw new Exception("Cannot read current WLAN profile");
+                profileName = "HShareGC-" + Guid.NewGuid().ToString("N").Substring(0, 8);
+                string escName = SecurityElement.Escape(profileName);
+                string escSsid = SecurityElement.Escape(ssid);
+                string escPass = SecurityElement.Escape(passphrase);
+                string xml = "<?xml version=\"1.0\"?>"
+                    + "<WLANProfile xmlns=\"http://www.microsoft.com/networking/WLAN/profile/v1\">"
+                    + "<name>" + escName + "</name>"
+                    + "<SSIDConfig><SSID><name>" + escSsid + "</name></SSID><nonBroadcast>true</nonBroadcast></SSIDConfig>"
+                    + "<connectionType>ESS</connectionType>"
+                    + "<connectionMode>manual</connectionMode>"
+                    + "<MSM><security><authEncryption>"
+                    + "<authentication>WPA2PSK</authentication>"
+                    + "<encryption>AES</encryption>"
+                    + "<useOneX>false</useOneX>"
+                    + "</authEncryption><sharedKey>"
+                    + "<keyType>passPhrase</keyType>"
+                    + "<protected>false</protected>"
+                    + "<keyMaterial>" + escPass + "</keyMaterial>"
+                    + "</sharedKey></security></MSM>"
+                    + "</WLANProfile>";
+
+                uint reasonCode;
+                rc = WlanSetProfile(handle, ref ifaceGuid, 2, xml, null, false, IntPtr.Zero, out reasonCode);
+                if (rc != 0)
+                {
+                    throw new Exception(string.Format("WlanSetProfile failed: rc={0} reason={1}", rc, reasonCode));
+                }
+
+                installed = true;
+                rc = ConnectProfile(handle, ifaceGuid, profileName);
+                if (rc != 0) throw new Exception("WlanConnect failed: rc=" + rc);
+
+                DateTime deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
+                string guidStr = ifaceGuid.ToString("B").ToUpperInvariant();
+                bool assocOk = false;
+                while (DateTime.UtcNow < deadline)
+                {
+                    assocOk = CurrentProfile(handle, ifaceGuid) == profileName;
+                    if (assocOk)
+                    {
+                        foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
+                        {
+                            if (ni.OperationalStatus != OperationalStatus.Up) continue;
+                            if (string.IsNullOrEmpty(ni.Id) || ni.Id.ToUpperInvariant().IndexOf(guidStr, StringComparison.Ordinal) < 0) continue;
+                            foreach (var ua in ni.GetIPProperties().UnicastAddresses)
+                            {
+                                if (ua.Address.AddressFamily != AddressFamily.InterNetwork) continue;
+                                string ip = ua.Address.ToString();
+                                if (!ip.StartsWith("169.254.") && ip != "0.0.0.0")
+                                {
+                                    localIp = ip;
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    Thread.Sleep(200);
+                }
+
+                throw new Exception(assocOk ? "WLAN GC connected but DHCP IPv4 timed out" : "WLAN GC association timed out for SSID " + ssid);
+            }
+            finally
+            {
+                if (installed && localIp.Length == 0) ReleaseProfile(handle, ifaceGuid, profileName, previous);
+                if (listPtr != IntPtr.Zero) WlanFreeMemory(listPtr);
+                if (handle != IntPtr.Zero) WlanCloseHandle(handle, IntPtr.Zero);
+            }
+        }
+
+        private static string CurrentProfile(IntPtr handle, Guid iface)
+        {
+            uint size;
+            IntPtr data = IntPtr.Zero;
+            try
+            {
+                uint rc = WlanQueryInterface(handle, ref iface, WlanIntfOpcodeCurrentConnection, IntPtr.Zero, out size, out data, IntPtr.Zero);
+                if (rc == 5023) return ""; // ERROR_INVALID_STATE, disconnected
+                if (rc != 0 || data == IntPtr.Zero || size < 520) return null;
+                if (Marshal.ReadInt32(data) != 1) return "";
+                return Marshal.PtrToStringUni(IntPtr.Add(data, 8), 256).Split('\0')[0];
+            }
+            finally { if (data != IntPtr.Zero) WlanFreeMemory(data); }
+        }
+
+        private static uint ConnectProfile(IntPtr handle, Guid iface, string name)
+        {
+            var cp = new WLAN_CONNECTION_PARAMETERS { wlanConnectionMode = 0, strProfile = name, dot11BssType = 1 };
+            return WlanConnect(handle, ref iface, ref cp, IntPtr.Zero);
+        }
+
+        private static void ReleaseProfile(IntPtr handle, Guid iface, string name, string previous)
+        {
+            // A manual network change takes priority over restoring the old connection.
+            string current = CurrentProfile(handle, iface);
+            if (current == name) WlanDisconnect(handle, ref iface, IntPtr.Zero);
+            WlanDeleteProfile(handle, ref iface, name, IntPtr.Zero);
+            if ((current == name || current == "") && !string.IsNullOrEmpty(previous))
+                ConnectProfile(handle, iface, previous);
+        }
+
+        public static void DisconnectGcProfile(Guid ifaceGuid, string profileName, string previous)
+        {
+            if (ifaceGuid == Guid.Empty || string.IsNullOrEmpty(profileName)) return;
+            IntPtr handle = IntPtr.Zero;
+            try
+            {
+                uint ver;
+                if (WlanOpenHandle(2, IntPtr.Zero, out ver, out handle) != 0) return;
+                ReleaseProfile(handle, ifaceGuid, profileName, previous);
+            }
+            catch { }
+            finally
+            {
+                if (handle != IntPtr.Zero) WlanCloseHandle(handle, IntPtr.Zero);
+            }
+        }
 
         public static int ChannelToFreqMHz(int ch)
         {
@@ -479,8 +667,825 @@ namespace HonShareWinRT
         }
     }
 
-    // Opt-in dynamic loader for locally installed RealtekBTHuawei.dll on Realtek BT laptops.
-    // Never bundles vendor binaries; only activates when explicitly selected by the user.
+    // Decoupled ("枪弹分离") external driver/helper DLL locator.
+    // Searches user-configured driver directories first, then optional OEM system paths,
+    // without requiring HShare to bundle copyrighted vendor DLLs.
+    internal static class DriverLocator
+    {
+        public static string Locate(string dllName, string explicitPath, string driversDir, params string[] systemCandidates)
+        {
+            var candidates = new List<string>();
+            if (!string.IsNullOrEmpty(explicitPath))
+            {
+                if (Directory.Exists(explicitPath))
+                    candidates.Add(Path.Combine(explicitPath, dllName));
+                else
+                    candidates.Add(explicitPath);
+            }
+            if (!string.IsNullOrEmpty(driversDir))
+            {
+                candidates.Add(Path.Combine(driversDir, dllName));
+            }
+            string envDir = Environment.GetEnvironmentVariable("HSHARE_DRIVERS_DIR");
+            if (!string.IsNullOrEmpty(envDir))
+            {
+                candidates.Add(Path.Combine(envDir, dllName));
+            }
+            try
+            {
+                string baseDir = AppDomain.CurrentDomain.BaseDirectory;
+                if (!string.IsNullOrEmpty(baseDir))
+                    candidates.Add(Path.Combine(baseDir, "drivers", dllName));
+            }
+            catch { }
+            try
+            {
+                string localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                if (!string.IsNullOrEmpty(localApp))
+                    candidates.Add(Path.Combine(localApp, "HShare", "drivers", dllName));
+            }
+            catch { }
+            if (systemCandidates != null)
+            {
+                foreach (var sc in systemCandidates)
+                {
+                    if (!string.IsNullOrEmpty(sc)) candidates.Add(sc);
+                }
+            }
+            foreach (var p in candidates)
+            {
+                try
+                {
+                    if (!string.IsNullOrEmpty(p) && File.Exists(p)) return Path.GetFullPath(p);
+                }
+                catch { }
+            }
+            return "";
+        }
+    }
+
+    // Pure Win32 DeviceIoControl client for Realtek Bluetooth \\.\BtFilter multi-adv
+    // driver interface (IOCTL formula (cmd | 0x88D00) << 2). Zero vendor DLL dependency.
+    internal sealed class RealtekIoctlAdv
+    {
+        private const string DevicePath = @"\\.\BtFilter";
+        private const uint GENERIC_READ = 0x80000000u;
+        private const uint GENERIC_WRITE = 0x40000000u;
+        private const uint OPEN_EXISTING = 3u;
+        private const uint FILE_ATTRIBUTE_NORMAL = 0x80u;
+        private const int ERROR_IO_PENDING = 997;
+
+        private const uint IoctlSetMultiAdvParam = (0x2Bu | 0x88D00u) << 2; // 0x2234AC
+        private const uint IoctlSetAdvData = (0x2Cu | 0x88D00u) << 2;       // 0x2234B0
+        private const uint IoctlEnableAdv = (0x2Du | 0x88D00u) << 2;        // 0x2234B4
+        private const uint IoctlCloseAdv = (0x2Eu | 0x88D00u) << 2;         // 0x2234B8
+        private const uint IoctlSetScanRspData = (0x34u | 0x88D00u) << 2;   // 0x2234D0
+
+        private static readonly IntPtr INVALID_HANDLE_VALUE = new IntPtr(-1);
+
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern IntPtr CreateFileW(
+            string lpFileName, uint dwDesiredAccess, uint dwShareMode, IntPtr lpSecurityAttributes,
+            uint dwCreationDisposition, uint dwFlagsAndAttributes, IntPtr hTemplateFile);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool DeviceIoControl(
+            IntPtr hDevice, uint dwIoControlCode,
+            byte[] lpInBuffer, uint nInBufferSize,
+            byte[] lpOutBuffer, uint nOutBufferSize,
+            out uint lpBytesReturned, IntPtr lpOverlapped);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool CloseHandle(IntPtr hObject);
+
+        private IntPtr _handle = INVALID_HANDLE_VALUE;
+        private readonly List<byte> _activeInstances = new List<byte>();
+
+        public bool IsActive { get { return _handle != INVALID_HANDLE_VALUE && _activeInstances.Count > 0; } }
+
+        public static bool Probe()
+        {
+            IntPtr h = CreateFileW(DevicePath, GENERIC_READ | GENERIC_WRITE, 0, IntPtr.Zero, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, IntPtr.Zero);
+            if (h == INVALID_HANDLE_VALUE || h == IntPtr.Zero) return false;
+            CloseHandle(h);
+            return true;
+        }
+
+        private bool SendIoctl(uint code, byte[] input, out int win32Err, out uint drvStatus)
+        {
+            win32Err = 0;
+            drvStatus = 0;
+            byte[] outBuf = new byte[4];
+            uint ret;
+            bool ok = DeviceIoControl(_handle, code, input, (uint)input.Length, outBuf, 4, out ret, IntPtr.Zero);
+            if (!ok)
+            {
+                win32Err = Marshal.GetLastWin32Error();
+                if (win32Err == ERROR_IO_PENDING) return true;
+                return false;
+            }
+            if (ret >= 4) drvStatus = BitConverter.ToUInt32(outBuf, 0);
+            return drvStatus == 0;
+        }
+
+        public Dictionary<string, object> StartSlots(List<RawAdvSlot> slots, ushort intervalUnits)
+        {
+            StopAll();
+            if (slots == null || slots.Count == 0) throw new ArgumentException("realtek-ioctl: no slots provided");
+            if (intervalUnits < 0x20) intervalUnits = 0x50;
+
+            _handle = CreateFileW(DevicePath, GENERIC_READ | GENERIC_WRITE, 0, IntPtr.Zero, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, IntPtr.Zero);
+            if (_handle == INVALID_HANDLE_VALUE || _handle == IntPtr.Zero)
+            {
+                _handle = INVALID_HANDLE_VALUE;
+                throw new Exception(@"realtek-ioctl: CreateFileW(\\.\BtFilter) failed: win32=" + Marshal.GetLastWin32Error());
+            }
+
+            var started = new List<string>();
+            int count = Math.Min(slots.Count, 4);
+            for (int i = 0; i < count; i++)
+            {
+                byte inst = (byte)(i + 1);
+                var s = slots[i];
+                byte[] adv = s.AdvData ?? new byte[0];
+                byte[] sr = s.ScanRspData ?? new byte[0];
+                if (adv.Length > 31) throw new ArgumentException("realtek-ioctl: ADV_IND > 31B");
+                if (sr.Length > 31) throw new ArgumentException("realtek-ioctl: SCAN_RSP > 31B");
+
+                byte[] param = new byte[23];
+                param[0] = (byte)(intervalUnits & 0xFF);
+                param[1] = (byte)((intervalUnits >> 8) & 0xFF);
+                param[2] = (byte)(intervalUnits & 0xFF);
+                param[3] = (byte)((intervalUnits >> 8) & 0xFF);
+                param[4] = 0x00; // ADV_IND connectable & scannable
+                if (s.RandomMac != null && s.RandomMac.Length == 6)
+                {
+                    param[5] = 0x01; // random address
+                    System.Buffer.BlockCopy(s.RandomMac, 0, param, 6, 6);
+                }
+                else
+                {
+                    param[5] = 0x00; // public BT MAC
+                }
+                param[19] = 0x07; // ch 37/38/39
+                param[20] = 0x00; // filter policy
+                param[21] = inst; // instance 1..4
+                param[22] = 0x00; // tx power
+
+                int err;
+                uint st;
+                if (!SendIoctl(IoctlSetMultiAdvParam, param, out err, out st))
+                {
+                    StopAll();
+                    throw new Exception(string.Format("realtek-ioctl: SetMultiAdvParam(inst={0}) failed: win32={1} status={2}", inst, err, st));
+                }
+
+                byte[] advBuf = new byte[1 + adv.Length];
+                advBuf[0] = inst;
+                if (adv.Length > 0) System.Buffer.BlockCopy(adv, 0, advBuf, 1, adv.Length);
+                if (!SendIoctl(IoctlSetAdvData, advBuf, out err, out st))
+                {
+                    StopAll();
+                    throw new Exception(string.Format("realtek-ioctl: SetAdvData(inst={0}) failed: win32={1} status={2}", inst, err, st));
+                }
+
+                if (sr.Length > 0)
+                {
+                    byte[] srBuf = new byte[1 + sr.Length];
+                    srBuf[0] = inst;
+                    System.Buffer.BlockCopy(sr, 0, srBuf, 1, sr.Length);
+                    if (!SendIoctl(IoctlSetScanRspData, srBuf, out err, out st))
+                    {
+                        StopAll();
+                        throw new Exception(string.Format("realtek-ioctl: SetScanRspData(inst={0}) failed: win32={1} status={2}", inst, err, st));
+                    }
+                }
+
+                if (!SendIoctl(IoctlEnableAdv, new byte[] { inst }, out err, out st))
+                {
+                    StopAll();
+                    throw new Exception(string.Format("realtek-ioctl: EnableAdv(inst={0}) failed: win32={1} status={2}", inst, err, st));
+                }
+
+                _activeInstances.Add(inst);
+                started.Add(string.Format("inst{0}(adv={1}B,sr={2}B)", inst, adv.Length, sr.Length));
+            }
+            return new Dictionary<string, object>
+            {
+                { "realtek_ioctl_device", DevicePath },
+                { "realtek_slots", started }
+            };
+        }
+
+        public bool Rearm()
+        {
+            if (_handle == INVALID_HANDLE_VALUE || _activeInstances.Count == 0) return false;
+            bool ok = true;
+            foreach (byte inst in _activeInstances)
+            {
+                int err;
+                uint st;
+                if (!SendIoctl(IoctlEnableAdv, new byte[] { inst }, out err, out st)) ok = false;
+            }
+            return ok;
+        }
+
+        public void StopAll()
+        {
+            if (_handle != INVALID_HANDLE_VALUE && _handle != IntPtr.Zero)
+            {
+                foreach (byte inst in _activeInstances)
+                {
+                    int err;
+                    uint st;
+                    try { SendIoctl(IoctlCloseAdv, new byte[] { inst }, out err, out st); } catch { }
+                }
+                _activeInstances.Clear();
+                CloseHandle(_handle);
+                _handle = INVALID_HANDLE_VALUE;
+            }
+            else
+            {
+                _activeInstances.Clear();
+            }
+        }
+    }
+
+    // Pure Win32 Windows BT Radio IOCTL_BTH_HCI_VENDOR_COMMAND (0x410050) client
+    // for Qualcomm/Atheros multi-adv (opcode 0xFD54). Zero vendor DLL dependency.
+    internal sealed class QualcommHciAdv
+    {
+        private const uint IOCTL_BTH_HCI_VENDOR_COMMAND = 0x410050u;
+        private const ushort OpcodeMultiAdv = 0xFD54;
+        private const ushort MfgQualcomm = 0x001D;
+        private const ushort MfgAtheros = 0x0045;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct BLUETOOTH_FIND_RADIO_PARAMS
+        {
+            public uint dwSize;
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct BLUETOOTH_RADIO_INFO
+        {
+            public uint dwSize;
+            public ulong address;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 248)]
+            public string szName;
+            public uint ulClassofDevice;
+            public ushort lmpSubversion;
+            public ushort manufacturer;
+        }
+
+        [DllImport("BluetoothAPIs.dll", SetLastError = true)]
+        private static extern IntPtr BluetoothFindFirstRadio(ref BLUETOOTH_FIND_RADIO_PARAMS pbtfrp, out IntPtr phRadio);
+
+        [DllImport("BluetoothAPIs.dll", SetLastError = true)]
+        private static extern bool BluetoothFindRadioClose(IntPtr hFind);
+
+        [DllImport("BluetoothAPIs.dll", SetLastError = true)]
+        private static extern uint BluetoothGetRadioInfo(IntPtr hRadio, ref BLUETOOTH_RADIO_INFO pRadioInfo);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool DeviceIoControl(
+            IntPtr hDevice, uint dwIoControlCode,
+            byte[] lpInBuffer, uint nInBufferSize,
+            byte[] lpOutBuffer, uint nOutBufferSize,
+            out uint lpBytesReturned, IntPtr lpOverlapped);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool CloseHandle(IntPtr hObject);
+
+        private IntPtr _radio = IntPtr.Zero;
+        private ushort _manufacturer = MfgQualcomm;
+        private readonly List<byte> _activeInstances = new List<byte>();
+
+        public bool IsActive { get { return _radio != IntPtr.Zero && _activeInstances.Count > 0; } }
+
+        private static bool OpenDefaultRadio(out IntPtr hRadio, out ushort mfg)
+        {
+            hRadio = IntPtr.Zero;
+            mfg = 0;
+            try
+            {
+                var fp = new BLUETOOTH_FIND_RADIO_PARAMS { dwSize = (uint)Marshal.SizeOf(typeof(BLUETOOTH_FIND_RADIO_PARAMS)) };
+                IntPtr hFind = BluetoothFindFirstRadio(ref fp, out hRadio);
+                if (hFind == IntPtr.Zero || hRadio == IntPtr.Zero) return false;
+                BluetoothFindRadioClose(hFind);
+                var info = new BLUETOOTH_RADIO_INFO { dwSize = (uint)Marshal.SizeOf(typeof(BLUETOOTH_RADIO_INFO)) };
+                if (BluetoothGetRadioInfo(hRadio, ref info) == 0)
+                {
+                    mfg = info.manufacturer;
+                }
+                return true;
+            }
+            catch
+            {
+                if (hRadio != IntPtr.Zero) { CloseHandle(hRadio); hRadio = IntPtr.Zero; }
+                return false;
+            }
+        }
+
+        public static bool Probe()
+        {
+            IntPtr h;
+            ushort mfg;
+            if (!OpenDefaultRadio(out h, out mfg)) return false;
+            CloseHandle(h);
+            return mfg == MfgQualcomm || mfg == MfgAtheros;
+        }
+
+        private bool SendVendorCmd(ushort opcode, byte[] parameters, out int win32Err)
+        {
+            win32Err = 0;
+            int pLen = parameters != null ? parameters.Length : 0;
+            // BTH_VENDOR_SPECIFIC_COMMAND:
+            //   uint32 ManufacturerId (4)
+            //   byte   LmpVersion (1)
+            //   byte   MatchAnySinglePattern (1)
+            //   uint16 Opcode (2)
+            //   byte   TotalParameterLength (1)
+            //   byte[] Parameters (pLen)
+            byte[] inBuf = new byte[9 + pLen];
+            uint mfgId = _manufacturer != 0 ? _manufacturer : MfgQualcomm;
+            inBuf[0] = (byte)(mfgId & 0xFF);
+            inBuf[1] = (byte)((mfgId >> 8) & 0xFF);
+            inBuf[2] = (byte)((mfgId >> 16) & 0xFF);
+            inBuf[3] = (byte)((mfgId >> 24) & 0xFF);
+            inBuf[4] = 0; // LmpVersion
+            inBuf[5] = 1; // MatchAnySinglePattern
+            inBuf[6] = (byte)(opcode & 0xFF);
+            inBuf[7] = (byte)((opcode >> 8) & 0xFF);
+            inBuf[8] = (byte)pLen;
+            if (pLen > 0) System.Buffer.BlockCopy(parameters, 0, inBuf, 9, pLen);
+
+            byte[] outBuf = new byte[256];
+            uint ret;
+            bool ok = DeviceIoControl(_radio, IOCTL_BTH_HCI_VENDOR_COMMAND, inBuf, (uint)inBuf.Length, outBuf, (uint)outBuf.Length, out ret, IntPtr.Zero);
+            if (!ok)
+            {
+                win32Err = Marshal.GetLastWin32Error();
+                return false;
+            }
+            return true;
+        }
+
+        public Dictionary<string, object> StartSlots(List<RawAdvSlot> slots, ushort intervalUnits)
+        {
+            StopAll();
+            if (slots == null || slots.Count == 0) throw new ArgumentException("qualcomm-hci: no slots provided");
+            if (intervalUnits < 0x20) intervalUnits = 0x50;
+
+            ushort mfg;
+            if (!OpenDefaultRadio(out _radio, out mfg))
+            {
+                throw new Exception("qualcomm-hci: BluetoothFindFirstRadio failed");
+            }
+            if (mfg != MfgQualcomm && mfg != MfgAtheros)
+            {
+                CloseHandle(_radio);
+                _radio = IntPtr.Zero;
+                throw new Exception("qualcomm-hci: Bluetooth radio changed or unsupported");
+            }
+            _manufacturer = mfg;
+
+            var started = new List<string>();
+            int count = Math.Min(slots.Count, 4);
+            for (int i = 0; i < count; i++)
+            {
+                byte inst = (byte)(i + 1);
+                var s = slots[i];
+                byte[] adv = s.AdvData ?? new byte[0];
+                byte[] sr = s.ScanRspData ?? new byte[0];
+                if (adv.Length > 31) throw new ArgumentException("qualcomm-hci: ADV_IND > 31B");
+                if (sr.Length > 31) throw new ArgumentException("qualcomm-hci: SCAN_RSP > 31B");
+
+                // Subcommand 0x01: Set Multi-Adv Parameters (24 bytes)
+                byte[] pParam = new byte[24];
+                pParam[0] = 0x01;
+                pParam[1] = (byte)(intervalUnits & 0xFF);
+                pParam[2] = (byte)((intervalUnits >> 8) & 0xFF);
+                pParam[3] = (byte)(intervalUnits & 0xFF);
+                pParam[4] = (byte)((intervalUnits >> 8) & 0xFF);
+                pParam[5] = 0x00; // ADV_IND
+                if (s.RandomMac != null && s.RandomMac.Length == 6)
+                {
+                    pParam[6] = 0x01;
+                    System.Buffer.BlockCopy(s.RandomMac, 0, pParam, 7, 6);
+                }
+                else
+                {
+                    pParam[6] = 0x00;
+                }
+                pParam[20] = 0x07; // channel map 37/38/39
+                pParam[21] = 0x00; // filter policy
+                pParam[22] = inst;
+                pParam[23] = 0x00; // tx power
+
+                int err;
+                if (!SendVendorCmd(OpcodeMultiAdv, pParam, out err))
+                {
+                    StopAll();
+                    throw new Exception(string.Format("qualcomm-hci: SetParam(inst={0}) failed: win32={1}", inst, err));
+                }
+
+                // Subcommand 0x02: Set Adv Data (34 bytes: [0x02, len, data[31], inst])
+                byte[] pAdv = new byte[34];
+                pAdv[0] = 0x02;
+                pAdv[1] = (byte)adv.Length;
+                if (adv.Length > 0) System.Buffer.BlockCopy(adv, 0, pAdv, 2, adv.Length);
+                pAdv[33] = inst;
+                if (!SendVendorCmd(OpcodeMultiAdv, pAdv, out err))
+                {
+                    StopAll();
+                    throw new Exception(string.Format("qualcomm-hci: SetAdvData(inst={0}) failed: win32={1}", inst, err));
+                }
+
+                // Subcommand 0x03: Set Scan Response Data (34 bytes)
+                if (sr.Length > 0)
+                {
+                    byte[] pSr = new byte[34];
+                    pSr[0] = 0x03;
+                    pSr[1] = (byte)sr.Length;
+                    System.Buffer.BlockCopy(sr, 0, pSr, 2, sr.Length);
+                    pSr[33] = inst;
+                    if (!SendVendorCmd(OpcodeMultiAdv, pSr, out err))
+                    {
+                        StopAll();
+                        throw new Exception(string.Format("qualcomm-hci: SetScanRsp(inst={0}) failed: win32={1}", inst, err));
+                    }
+                }
+
+                // Subcommand 0x05: Enable Multi-Adv (3 bytes: [0x05, enable=1, inst])
+                if (!SendVendorCmd(OpcodeMultiAdv, new byte[] { 0x05, 0x01, inst }, out err))
+                {
+                    StopAll();
+                    throw new Exception(string.Format("qualcomm-hci: Enable(inst={0}) failed: win32={1}", inst, err));
+                }
+
+                _activeInstances.Add(inst);
+                started.Add(string.Format("inst{0}(adv={1}B,sr={2}B)", inst, adv.Length, sr.Length));
+            }
+            return new Dictionary<string, object>
+            {
+                { "qualcomm_mfg", string.Format("0x{0:X4}", _manufacturer) },
+                { "qualcomm_slots", started }
+            };
+        }
+
+        public bool Rearm()
+        {
+            if (_radio == IntPtr.Zero || _activeInstances.Count == 0) return false;
+            bool ok = true;
+            foreach (byte inst in _activeInstances)
+            {
+                int err;
+                if (!SendVendorCmd(OpcodeMultiAdv, new byte[] { 0x05, 0x01, inst }, out err)) ok = false;
+            }
+            return ok;
+        }
+
+        public void StopAll()
+        {
+            if (_radio != IntPtr.Zero)
+            {
+                foreach (byte inst in _activeInstances)
+                {
+                    int err;
+                    try { SendVendorCmd(OpcodeMultiAdv, new byte[] { 0x05, 0x00, inst }, out err); } catch { }
+                }
+                _activeInstances.Clear();
+                CloseHandle(_radio);
+                _radio = IntPtr.Zero;
+            }
+            else
+            {
+                _activeInstances.Clear();
+            }
+        }
+    }
+
+    // Pure Win32 DeviceIoControl client for MediaTek Bluetooth \\.\mtkbtfilter
+    // driver interface (IOCTL 0x223418 with BT 5.0 Extended Advertising HCI commands).
+    // Zero vendor DLL dependency.
+    internal sealed class MediaTekIoctlAdv
+    {
+        private const string DevicePath = @"\\.\mtkbtfilter";
+        private const uint GENERIC_READ = 0x80000000u;
+        private const uint GENERIC_WRITE = 0x40000000u;
+        private const uint OPEN_EXISTING = 3u;
+        private const uint FILE_ATTRIBUTE_NORMAL = 0x80u;
+        private const uint IoctlHciCmd = 0x223418u;
+
+        private const ushort HciLeSetExtAdvParams = 0x2036;
+        private const ushort HciLeSetExtAdvData = 0x2037;
+        private const ushort HciLeSetExtScanRspData = 0x2038;
+        private const ushort HciLeSetExtAdvEnable = 0x2039;
+        private const ushort HciLeRemoveAdvSet = 0x203C;
+
+        private static readonly IntPtr INVALID_HANDLE_VALUE = new IntPtr(-1);
+
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern IntPtr CreateFileW(
+            string lpFileName, uint dwDesiredAccess, uint dwShareMode, IntPtr lpSecurityAttributes,
+            uint dwCreationDisposition, uint dwFlagsAndAttributes, IntPtr hTemplateFile);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool DeviceIoControl(
+            IntPtr hDevice, uint dwIoControlCode,
+            byte[] lpInBuffer, uint nInBufferSize,
+            byte[] lpOutBuffer, uint nOutBufferSize,
+            out uint lpBytesReturned, IntPtr lpOverlapped);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool CloseHandle(IntPtr hObject);
+
+        private IntPtr _handle = INVALID_HANDLE_VALUE;
+        private readonly List<byte> _activeHandles = new List<byte>();
+
+        public bool IsActive { get { return _handle != INVALID_HANDLE_VALUE && _activeHandles.Count > 0; } }
+
+        public static bool Probe()
+        {
+            IntPtr h = CreateFileW(DevicePath, GENERIC_READ | GENERIC_WRITE, 0, IntPtr.Zero, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, IntPtr.Zero);
+            if (h == INVALID_HANDLE_VALUE || h == IntPtr.Zero) return false;
+            CloseHandle(h);
+            return true;
+        }
+
+        private bool SendHciCmd(ushort opcode, byte[] parameters, out int win32Err, out byte hciStatus)
+        {
+            win32Err = 0;
+            hciStatus = 0;
+            int pLen = parameters != null ? parameters.Length : 0;
+            byte[] inBuf = new byte[4 + pLen];
+            inBuf[0] = 0x01; // HCI Command packet indicator
+            inBuf[1] = (byte)(opcode & 0xFF);
+            inBuf[2] = (byte)((opcode >> 8) & 0xFF);
+            inBuf[3] = (byte)pLen;
+            if (pLen > 0) System.Buffer.BlockCopy(parameters, 0, inBuf, 4, pLen);
+
+            byte[] outBuf = new byte[0x104];
+            uint ret;
+            bool ok = DeviceIoControl(_handle, IoctlHciCmd, inBuf, (uint)inBuf.Length, outBuf, (uint)outBuf.Length, out ret, IntPtr.Zero);
+            if (!ok)
+            {
+                win32Err = Marshal.GetLastWin32Error();
+                return false;
+            }
+            // Standard HCI Command Complete event: [0x04, 0x0E, len, numCmds, opLo, opHi, status, ...]
+            if (ret >= 7 && outBuf[0] == 0x04 && outBuf[1] == 0x0E)
+            {
+                hciStatus = outBuf[6];
+                return hciStatus == 0;
+            }
+            if (ret >= 6 && outBuf[0] == 0x0E)
+            {
+                hciStatus = outBuf[5];
+                return hciStatus == 0;
+            }
+            return true;
+        }
+
+        public Dictionary<string, object> StartSlots(List<RawAdvSlot> slots, ushort intervalUnits)
+        {
+            StopAll();
+            if (slots == null || slots.Count == 0) throw new ArgumentException("mediatek-ioctl: no slots provided");
+            if (intervalUnits < 0x20) intervalUnits = 0x50;
+
+            _handle = CreateFileW(DevicePath, GENERIC_READ | GENERIC_WRITE, 0, IntPtr.Zero, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, IntPtr.Zero);
+            if (_handle == INVALID_HANDLE_VALUE || _handle == IntPtr.Zero)
+            {
+                _handle = INVALID_HANDLE_VALUE;
+                throw new Exception(@"mediatek-ioctl: CreateFileW(\\.\mtkbtfilter) failed: win32=" + Marshal.GetLastWin32Error());
+            }
+
+            var started = new List<string>();
+            int count = Math.Min(slots.Count, 4);
+            for (int i = 0; i < count; i++)
+            {
+                byte advHandle = (byte)(i + 1);
+                var s = slots[i];
+                byte[] adv = s.AdvData ?? new byte[0];
+                byte[] sr = s.ScanRspData ?? new byte[0];
+
+                // HCI_LE_Set_Extended_Advertising_Parameters (25B):
+                // props = 0x0013 (legacy ADV_IND: connectable + scannable + legacy)
+                byte[] p = new byte[25];
+                p[0] = advHandle;
+                p[1] = 0x13;
+                p[2] = 0x00;
+                p[3] = (byte)(intervalUnits & 0xFF);
+                p[4] = (byte)((intervalUnits >> 8) & 0xFF);
+                p[5] = 0x00;
+                p[6] = (byte)(intervalUnits & 0xFF);
+                p[7] = (byte)((intervalUnits >> 8) & 0xFF);
+                p[8] = 0x00;
+                p[9] = 0x07; // channel map 37/38/39
+                p[10] = (s.RandomMac != null && s.RandomMac.Length == 6) ? (byte)0x01 : (byte)0x00;
+                p[11] = 0x00; // peer addr type
+                p[18] = 0x00; // filter policy
+                p[19] = 0x7F; // tx power: no preference
+                p[20] = 0x01; // primary PHY = LE 1M
+                p[21] = 0x00; // max skip
+                p[22] = 0x01; // secondary PHY = LE 1M
+                p[23] = advHandle; // SID
+                p[24] = 0x00; // scan req notify disabled
+
+                int err;
+                byte hciSt;
+                if (!SendHciCmd(HciLeSetExtAdvParams, p, out err, out hciSt))
+                {
+                    StopAll();
+                    throw new Exception(string.Format("mediatek-ioctl: SetExtAdvParams(h={0}) failed: win32={1} hci=0x{2:X2}", advHandle, err, hciSt));
+                }
+
+                byte[] advParams = new byte[4 + adv.Length];
+                advParams[0] = advHandle;
+                advParams[1] = 0x03; // complete data
+                advParams[2] = 0x00; // fragment pref
+                advParams[3] = (byte)adv.Length;
+                if (adv.Length > 0) System.Buffer.BlockCopy(adv, 0, advParams, 4, adv.Length);
+                if (!SendHciCmd(HciLeSetExtAdvData, advParams, out err, out hciSt))
+                {
+                    StopAll();
+                    throw new Exception(string.Format("mediatek-ioctl: SetExtAdvData(h={0}) failed: win32={1} hci=0x{2:X2}", advHandle, err, hciSt));
+                }
+
+                if (sr.Length > 0)
+                {
+                    byte[] srParams = new byte[4 + sr.Length];
+                    srParams[0] = advHandle;
+                    srParams[1] = 0x03;
+                    srParams[2] = 0x00;
+                    srParams[3] = (byte)sr.Length;
+                    System.Buffer.BlockCopy(sr, 0, srParams, 4, sr.Length);
+                    if (!SendHciCmd(HciLeSetExtScanRspData, srParams, out err, out hciSt))
+                    {
+                        StopAll();
+                        throw new Exception(string.Format("mediatek-ioctl: SetExtScanRsp(h={0}) failed: win32={1} hci=0x{2:X2}", advHandle, err, hciSt));
+                    }
+                }
+
+                byte[] enParams = new byte[] { 0x01, 0x01, advHandle, 0x00, 0x00, 0x00 };
+                if (!SendHciCmd(HciLeSetExtAdvEnable, enParams, out err, out hciSt))
+                {
+                    StopAll();
+                    throw new Exception(string.Format("mediatek-ioctl: SetExtAdvEnable(h={0}) failed: win32={1} hci=0x{2:X2}", advHandle, err, hciSt));
+                }
+
+                _activeHandles.Add(advHandle);
+                started.Add(string.Format("h{0}(adv={1}B,sr={2}B)", advHandle, adv.Length, sr.Length));
+            }
+            return new Dictionary<string, object>
+            {
+                { "mediatek_ioctl_device", DevicePath },
+                { "mediatek_slots", started }
+            };
+        }
+
+        public bool Rearm()
+        {
+            if (_handle == INVALID_HANDLE_VALUE || _activeHandles.Count == 0) return false;
+            bool ok = true;
+            foreach (byte h in _activeHandles)
+            {
+                int err;
+                byte st;
+                if (!SendHciCmd(HciLeSetExtAdvEnable, new byte[] { 0x01, 0x01, h, 0x00, 0x00, 0x00 }, out err, out st)) ok = false;
+            }
+            return ok;
+        }
+
+        public void StopAll()
+        {
+            if (_handle != INVALID_HANDLE_VALUE && _handle != IntPtr.Zero)
+            {
+                foreach (byte h in _activeHandles)
+                {
+                    int err;
+                    byte st;
+                    try { SendHciCmd(HciLeSetExtAdvEnable, new byte[] { 0x00, 0x01, h, 0x00, 0x00, 0x00 }, out err, out st); } catch { }
+                    try { SendHciCmd(HciLeRemoveAdvSet, new byte[] { h }, out err, out st); } catch { }
+                }
+                _activeHandles.Clear();
+                CloseHandle(_handle);
+                _handle = INVALID_HANDLE_VALUE;
+            }
+            else
+            {
+                _activeHandles.Clear();
+            }
+        }
+    }
+
+    // Decoupled ("枪弹分离") optional Intel Wi-Fi PIE (MurocApi.dll) helper for
+    // 5GHz P2P GO preferred channel hints. Loaded only if present on the machine
+    // (Intel PROSet or user drivers dir); never bundled and never blocks P2P start.
+    internal sealed class IntelPieHelper
+    {
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern IntPtr LoadLibraryW(string lpLibFileName);
+
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Ansi)]
+        private static extern IntPtr GetProcAddress(IntPtr hModule, string procName);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool FreeLibrary(IntPtr hModule);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate int FnWifiPanPreferredChannel(byte[] cfgBuf, int bufSize);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate int FnWifiPanResetChannel();
+
+        private IntPtr _mod = IntPtr.Zero;
+        private FnWifiPanPreferredChannel _setPreferred;
+        private FnWifiPanResetChannel _resetPreferred;
+        private bool _applied;
+
+        public static string LocateDll(string driversDir)
+        {
+            var sys = new List<string>();
+            try
+            {
+                using (var key = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Intel\Wireless"))
+                {
+                    if (key != null)
+                    {
+                        string binDir = key.GetValue("PROSetBinDir") as string;
+                        if (!string.IsNullOrEmpty(binDir))
+                        {
+                            sys.Add(Path.Combine(binDir, "MurocApi.dll"));
+                        }
+                    }
+                }
+            }
+            catch { }
+            string pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+            sys.Add(Path.Combine(pf, "Intel", "WiFi", "bin", "MurocApi.dll"));
+            sys.Add(Path.Combine(pf, "Intel", "Wireless", "bin", "MurocApi.dll"));
+            return DriverLocator.Locate("MurocApi.dll", "", driversDir, sys.ToArray());
+        }
+
+        public bool TrySetPreferred5GHzChannel(int channel, string driversDir)
+        {
+            if (channel < 36 || channel > 165) return false;
+            try
+            {
+                string path = LocateDll(driversDir);
+                if (string.IsNullOrEmpty(path)) return false;
+                if (_mod == IntPtr.Zero)
+                {
+                    _mod = LoadLibraryW(path);
+                    if (_mod == IntPtr.Zero) return false;
+                }
+                IntPtr pSet = GetProcAddress(_mod, "WifiPanSetPreferredChannelSettings");
+                IntPtr pReset = GetProcAddress(_mod, "WifiPanResetPreferredChannelSettings");
+                if (pSet == IntPtr.Zero || pReset == IntPtr.Zero) return false;
+                _setPreferred = (FnWifiPanPreferredChannel)Marshal.GetDelegateForFunctionPointer(pSet, typeof(FnWifiPanPreferredChannel));
+                _resetPreferred = (FnWifiPanResetChannel)Marshal.GetDelegateForFunctionPointer(pReset, typeof(FnWifiPanResetChannel));
+
+                // MurocApi preferred channel request buffer (0x9C bytes, header size=0x9C, channel at offset 8).
+                byte[] buf = new byte[0x9C];
+                buf[0] = 0x9C;
+                buf[4] = 0x01; // enable preferred channel
+                buf[8] = (byte)(channel & 0xFF);
+                buf[9] = (byte)((channel >> 8) & 0xFF);
+                int rc = _setPreferred(buf, buf.Length);
+                _applied = (rc == 0);
+                return _applied;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public void TryReset()
+        {
+            try
+            {
+                if (_applied && _resetPreferred != null)
+                {
+                    _resetPreferred();
+                }
+            }
+            catch { }
+            _applied = false;
+            if (_mod != IntPtr.Zero)
+            {
+                try { FreeLibrary(_mod); } catch { }
+                _mod = IntPtr.Zero;
+            }
+            _setPreferred = null;
+            _resetPreferred = null;
+        }
+    }
+
+    // Opt-in decoupled dynamic loader for external RealtekBTHuawei.dll on Realtek BT laptops.
+    // Never bundles vendor binaries; searches DriverLocator paths and OEM install directories.
     internal sealed class RealtekDllAdv
     {
         [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
@@ -512,27 +1517,24 @@ namespace HonShareWinRT
         private FnCloseAdv _closeAdv;
         private readonly List<byte> _activeInstances = new List<byte>();
 
-        public static string LocateDll(string explicitPath)
+        public static string LocateDll(string explicitPath, string driversDir = "")
         {
-            var candidates = new List<string>();
-            if (!string.IsNullOrEmpty(explicitPath)) candidates.Add(explicitPath);
             string pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
             string pfx86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
-            candidates.Add(Path.Combine(pf, "Huawei", "PCManager", "RealtekBTHuawei.dll"));
-            candidates.Add(Path.Combine(pfx86, "Huawei", "PCManager", "RealtekBTHuawei.dll"));
-            candidates.Add(Path.Combine(pf, "HONOR", "PCManager", "RealtekBTHuawei.dll"));
-            candidates.Add(Path.Combine(pf, "HONOR", "TrustCircle", "RealtekBTHuawei.dll"));
-            foreach (var p in candidates)
-            {
-                if (!string.IsNullOrEmpty(p) && File.Exists(p)) return p;
-            }
-            return "";
+            return DriverLocator.Locate(
+                "RealtekBTHuawei.dll",
+                explicitPath,
+                driversDir,
+                Path.Combine(pf, "Huawei", "PCManager", "RealtekBTHuawei.dll"),
+                Path.Combine(pfx86, "Huawei", "PCManager", "RealtekBTHuawei.dll"),
+                Path.Combine(pf, "HONOR", "PCManager", "RealtekBTHuawei.dll"),
+                Path.Combine(pf, "HONOR", "TrustCircle", "RealtekBTHuawei.dll"));
         }
 
-        public Dictionary<string, object> StartSlots(string dllPath, List<RawAdvSlot> slots)
+        public Dictionary<string, object> StartSlots(string dllPath, string driversDir, List<RawAdvSlot> slots)
         {
             StopAll();
-            string resolved = LocateDll(dllPath);
+            string resolved = LocateDll(dllPath, driversDir);
             if (string.IsNullOrEmpty(resolved))
             {
                 throw new Exception("RealtekBTHuawei.dll not found on system (use -realtek-dll to specify path)");
@@ -678,7 +1680,11 @@ namespace HonShareWinRT
         private static readonly ConcurrentDictionary<string, GattSubscribedClient> _subscribedClients = new ConcurrentDictionary<string, GattSubscribedClient>();
         private static readonly List<BluetoothLEAdvertisementPublisher> _advPublishers = new List<BluetoothLEAdvertisementPublisher>();
         private static readonly IntelIoctlAdv _intelAdv = new IntelIoctlAdv();
+        private static readonly RealtekIoctlAdv _realtekIoctlAdv = new RealtekIoctlAdv();
         private static readonly RealtekDllAdv _realtekAdv = new RealtekDllAdv();
+        private static readonly QualcommHciAdv _qualcommAdv = new QualcommHciAdv();
+        private static readonly MediaTekIoctlAdv _mediatekAdv = new MediaTekIoctlAdv();
+        private static readonly IntelPieHelper _intelPie = new IntelPieHelper();
         private static string _activeBackend = "winrt";
 
         // BLE Scanner state
@@ -691,14 +1697,27 @@ namespace HonShareWinRT
         private static readonly ConcurrentDictionary<string, GattClientConn> _gattClients = new ConcurrentDictionary<string, GattClientConn>();
         private static int _nextConnId = 0;
 
-        // Wi-Fi Direct Legacy AP GO state
+        // Wi-Fi Direct Legacy AP GO / Mobile Hotspot fallback / WLAN GC state
         private static readonly object P2pLock = new object();
         private static WiFiDirectAdvertisementPublisher _p2pPub;
         private static WiFiDirectConnectionListener _p2pListener;
         private static readonly List<WiFiDirectDevice> _p2pDevices = new List<WiFiDirectDevice>();
+        private static NetworkOperatorTetheringManager _tetheringMgr;
+        private static NetworkOperatorTetheringAccessPointConfiguration _originalHotspot;
+        private static string _temporarySsid, _temporaryPass;
+        private static Guid _gcIfaceGuid = Guid.Empty;
+        private static string _gcProfileName = "";
+        private static string _gcPreviousProfile;
 
         static void Main(string[] args)
         {
+            if (args.Length == 1 && args[0] == "--clear-request-history")
+            {
+                // The desktop registers "HShare" as its notification AppID.
+                try { Windows.UI.Notifications.ToastNotificationManager.History.Clear("HShare"); }
+                catch (Exception) { Environment.ExitCode = 1; }
+                return;
+            }
             Console.InputEncoding = new UTF8Encoding(false);
             Console.OutputEncoding = new UTF8Encoding(false);
 
@@ -785,6 +1804,12 @@ namespace HonShareWinRT
                         break;
                     case "p2p_stop":
                         data = CmdP2pStop();
+                        break;
+                    case "p2p_connect_gc":
+                        data = CmdP2pConnectGC(req);
+                        break;
+                    case "p2p_disconnect_gc":
+                        data = CmdP2pDisconnectGC();
                         break;
                     default:
                         EmitResp(id, false, null, "unknown command: " + cmd);
@@ -881,8 +1906,20 @@ namespace HonShareWinRT
             bool intelAvail = false;
             try { intelAvail = IntelIoctlAdv.Probe(out intelVendor, out intelApiVer, out intelPath); } catch { }
 
+            bool rtkIoctlAvail = false;
+            try { rtkIoctlAvail = RealtekIoctlAdv.Probe(); } catch { }
+
             string rtkPath = "";
             try { rtkPath = RealtekDllAdv.LocateDll(""); } catch { }
+
+            bool qcomAvail = false;
+            try { qcomAvail = QualcommHciAdv.Probe(); } catch { }
+
+            bool mtkAvail = false;
+            try { mtkAvail = MediaTekIoctlAdv.Probe(); } catch { }
+
+            string piePath = "";
+            try { piePath = IntelPieHelper.LocateDll(""); } catch { }
 
             return new Dictionary<string, object>
             {
@@ -901,8 +1938,13 @@ namespace HonShareWinRT
                 { "intel_ioctl_available", intelAvail },
                 { "intel_ioctl_vendor", intelVendor },
                 { "intel_api_ver", (int)intelApiVer },
+                { "realtek_ioctl_available", rtkIoctlAvail },
                 { "realtek_dll_available", !string.IsNullOrEmpty(rtkPath) },
                 { "realtek_dll_path", rtkPath },
+                { "qualcomm_hci_available", qcomAvail },
+                { "mediatek_ioctl_available", mtkAvail },
+                { "intel_pie_available", !string.IsNullOrEmpty(piePath) },
+                { "intel_pie_path", piePath },
                 { "active_backend", _activeBackend }
             };
         }
@@ -998,6 +2040,7 @@ namespace HonShareWinRT
         {
             string backend = GetStr(req, "backend", "winrt").ToLowerInvariant();
             string realtekDll = GetStr(req, "realtek_dll", "");
+            string driversDir = GetStr(req, "drivers_dir", "");
             bool includeFlags = GetBool(req, "include_flags", true);
             int intervalUnits = GetInt(req, "interval_units", 0x50); // 50ms default (80 * 0.625ms)
             int companyId = GetInt(req, "mfg_company", 0x027D);
@@ -1029,12 +2072,26 @@ namespace HonShareWinRT
                 {
                     string v, p;
                     uint api;
+                    string vendor = "";
+                    try { vendor = RadioDetails.Read(WaitOp(BluetoothAdapter.GetDefaultAsync(), 3000)).Vendor; } catch { }
                     if (IntelIoctlAdv.Probe(out v, out api, out p))
                     {
                         effectiveBackend = "intel-ioctl";
                     }
-                    else if (!string.IsNullOrEmpty(RealtekDllAdv.LocateDll(realtekDll)) &&
-                        RadioDetails.Read(WaitOp(BluetoothAdapter.GetDefaultAsync(), 3000)).Vendor == "Realtek")
+                    else if (RealtekIoctlAdv.Probe() && (vendor == "Realtek" || string.IsNullOrEmpty(vendor)))
+                    {
+                        effectiveBackend = "realtek-ioctl";
+                    }
+                    else if (QualcommHciAdv.Probe() && (vendor == "Qualcomm" || string.IsNullOrEmpty(vendor)))
+                    {
+                        effectiveBackend = "qualcomm-hci";
+                    }
+                    else if (MediaTekIoctlAdv.Probe() && (vendor == "MediaTek" || string.IsNullOrEmpty(vendor)))
+                    {
+                        effectiveBackend = "mediatek-ioctl";
+                    }
+                    else if (!string.IsNullOrEmpty(RealtekDllAdv.LocateDll(realtekDll, driversDir)) &&
+                        vendor == "Realtek")
                     {
                         effectiveBackend = "realtek-dll";
                     }
@@ -1045,7 +2102,11 @@ namespace HonShareWinRT
                     }
                 }
 
-                bool isOemBackend = effectiveBackend == "intel-ioctl" || effectiveBackend == "realtek-dll";
+                bool isOemBackend = effectiveBackend == "intel-ioctl" ||
+                    effectiveBackend == "realtek-ioctl" ||
+                    effectiveBackend == "realtek-dll" ||
+                    effectiveBackend == "qualcomm-hci" ||
+                    effectiveBackend == "mediatek-ioctl";
                 // For OEM backends, keep WinRT GattServiceProvider connectable (registers 0xFE35
                 // ATT database for incoming phone connections on the Public BT MAC) while
                 // defaulting IsDiscoverable=false so WinRT doesn't fight the OEM ADV_IND.
@@ -1110,12 +2171,36 @@ namespace HonShareWinRT
                     result["backend_used"] = "intel-ioctl";
                     return result;
                 }
+                if (effectiveBackend == "realtek-ioctl")
+                {
+                    var rtkRes = _realtekIoctlAdv.StartSlots(oemSlots, (ushort)intervalUnits);
+                    foreach (var kv in rtkRes) result[kv.Key] = kv.Value;
+                    _activeBackend = "realtek-ioctl";
+                    result["backend_used"] = "realtek-ioctl";
+                    return result;
+                }
                 if (effectiveBackend == "realtek-dll")
                 {
-                    var rtkRes = _realtekAdv.StartSlots(realtekDll, oemSlots);
+                    var rtkRes = _realtekAdv.StartSlots(realtekDll, driversDir, oemSlots);
                     foreach (var kv in rtkRes) result[kv.Key] = kv.Value;
                     _activeBackend = "realtek-dll";
                     result["backend_used"] = "realtek-dll";
+                    return result;
+                }
+                if (effectiveBackend == "qualcomm-hci")
+                {
+                    var qcRes = _qualcommAdv.StartSlots(oemSlots, (ushort)intervalUnits);
+                    foreach (var kv in qcRes) result[kv.Key] = kv.Value;
+                    _activeBackend = "qualcomm-hci";
+                    result["backend_used"] = "qualcomm-hci";
+                    return result;
+                }
+                if (effectiveBackend == "mediatek-ioctl")
+                {
+                    var mtkRes = _mediatekAdv.StartSlots(oemSlots, (ushort)intervalUnits);
+                    foreach (var kv in mtkRes) result[kv.Key] = kv.Value;
+                    _activeBackend = "mediatek-ioctl";
+                    result["backend_used"] = "mediatek-ioctl";
                     return result;
                 }
 
@@ -1446,6 +2531,15 @@ namespace HonShareWinRT
             };
         }
 
+        private static bool RearmActiveBackendLocked()
+        {
+            if (_activeBackend == "intel-ioctl" && _intelAdv.IsActive) return _intelAdv.Rearm();
+            if (_activeBackend == "realtek-ioctl" && _realtekIoctlAdv.IsActive) return _realtekIoctlAdv.Rearm();
+            if (_activeBackend == "qualcomm-hci" && _qualcommAdv.IsActive) return _qualcommAdv.Rearm();
+            if (_activeBackend == "mediatek-ioctl" && _mediatekAdv.IsActive) return _mediatekAdv.Rearm();
+            return false;
+        }
+
         private static void ScheduleIntelRearm(int delayMs)
         {
             ThreadPool.QueueUserWorkItem(_ =>
@@ -1454,16 +2548,15 @@ namespace HonShareWinRT
                 {
                     if (delayMs > 0) Thread.Sleep(delayMs);
                     bool ok = false;
+                    string backend = "";
                     lock (AdvLock)
                     {
-                        if (_activeBackend == "intel-ioctl" && _intelAdv.IsActive)
-                        {
-                            ok = _intelAdv.Rearm();
-                        }
+                        backend = _activeBackend;
+                        ok = RearmActiveBackendLocked();
                     }
                     if (ok)
                     {
-                        EmitEvent("log", new Dictionary<string, object> { { "msg", "intel-ioctl BLE adv re-armed after GATT event" } });
+                        EmitEvent("log", new Dictionary<string, object> { { "msg", backend + " BLE adv re-armed after GATT event" } });
                     }
                 }
                 catch { }
@@ -1475,10 +2568,7 @@ namespace HonShareWinRT
             bool ok = false;
             lock (AdvLock)
             {
-                if (_activeBackend == "intel-ioctl" && _intelAdv.IsActive)
-                {
-                    ok = _intelAdv.Rearm();
-                }
+                ok = RearmActiveBackendLocked();
             }
             return new Dictionary<string, object> { { "rearmed", ok } };
         }
@@ -1518,7 +2608,10 @@ namespace HonShareWinRT
         {
             var failures = new List<string>();
             try { _intelAdv.StopAll(); } catch (Exception e) { failures.Add("Intel: " + e.Message); }
+            try { _realtekIoctlAdv.StopAll(); } catch (Exception e) { failures.Add("RealtekIOCTL: " + e.Message); }
             try { _realtekAdv.StopAll(); } catch (Exception e) { failures.Add("Realtek: " + e.Message); }
+            try { _qualcommAdv.StopAll(); } catch (Exception e) { failures.Add("Qualcomm: " + e.Message); }
+            try { _mediatekAdv.StopAll(); } catch (Exception e) { failures.Add("MediaTek: " + e.Message); }
             for (int i = _advPublishers.Count - 1; i >= 0; --i)
             {
                 try { StopPublisher(_advPublishers[i]); _advPublishers.RemoveAt(i); }
@@ -2012,12 +3105,106 @@ namespace HonShareWinRT
             return new Dictionary<string, object> { { "disconnected", true } };
         }
 
-        // ------------------------------------------------------------------ Wi-Fi Direct Legacy AP GO
+        // ------------------------------------------------------------------ Wi-Fi Direct Legacy AP GO / Hotspot Fallback / WLAN GC
+
+        private static bool TryStartHotspotLocked(string ssid, string pass, out string statusOut)
+        {
+            statusOut = "";
+            try
+            {
+                var profile = NetworkInformation.GetInternetConnectionProfile();
+                if (profile == null)
+                {
+                    var profiles = NetworkInformation.GetConnectionProfiles();
+                    if (profiles != null && profiles.Count > 0) profile = profiles[0];
+                }
+                if (profile == null)
+                {
+                    statusOut = "no connection profile for tethering";
+                    return false;
+                }
+                var mgr = NetworkOperatorTetheringManager.CreateFromConnectionProfile(profile);
+                if (mgr == null)
+                {
+                    statusOut = "CreateFromConnectionProfile returned null";
+                    return false;
+                }
+                var cap = NetworkOperatorTetheringManager.GetTetheringCapabilityFromConnectionProfile(profile);
+                if (cap != TetheringCapability.Enabled)
+                {
+                    statusOut = "tethering capability=" + cap;
+                    return false;
+                }
+
+                // Only share credentials generated for this session. Never borrow a user's hotspot.
+                if (mgr.TetheringOperationalState != TetheringOperationalState.Off || _tetheringMgr != null)
+                {
+                    statusOut = "mobile hotspot already in use";
+                    return false;
+                }
+                var original = mgr.GetCurrentAccessPointConfiguration();
+                if (original == null || string.IsNullOrEmpty(original.Ssid) || string.IsNullOrEmpty(original.Passphrase))
+                {
+                    statusOut = "cannot save hotspot configuration";
+                    return false;
+                }
+                _originalHotspot = original;
+                _temporarySsid = ssid;
+                _temporaryPass = pass;
+                _tetheringMgr = mgr;
+                var temporary = new NetworkOperatorTetheringAccessPointConfiguration { Ssid = ssid, Passphrase = pass };
+                WaitAction(mgr.ConfigureAccessPointAsync(temporary), 5000);
+                if (!IsTemporaryHotspot(mgr)) throw new Exception("hotspot configuration changed");
+                var result = WaitOp(mgr.StartTetheringAsync(), 10000);
+                if (result == null || result.Status != TetheringOperationStatus.Success || !IsTemporaryHotspot(mgr))
+                    throw new Exception("StartTethering failed: " + (result == null ? "null" : result.Status.ToString()));
+                statusOut = "HotspotStarted";
+                return true;
+            }
+            catch (Exception ex)
+            {
+                statusOut = "Hotspot error: " + ex.Message;
+                ReleaseHotspotLocked();
+                return false;
+            }
+        }
+
+        private static bool IsTemporaryHotspot(NetworkOperatorTetheringManager mgr)
+        {
+            var cfg = mgr.GetCurrentAccessPointConfiguration();
+            return cfg != null && cfg.Ssid == _temporarySsid && cfg.Passphrase == _temporaryPass;
+        }
+
+        private static void ReleaseHotspotLocked()
+        {
+            var mgr = _tetheringMgr;
+            if (mgr == null) return;
+            try
+            {
+                if (IsTemporaryHotspot(mgr))
+                {
+                    if (mgr.TetheringOperationalState != TetheringOperationalState.Off)
+                        WaitOp(mgr.StopTetheringAsync(), 5000);
+                    if (mgr.TetheringOperationalState != TetheringOperationalState.Off)
+                        return; // Keep the snapshot for the next stop or shutdown.
+                    if (IsTemporaryHotspot(mgr))
+                        WaitAction(mgr.ConfigureAccessPointAsync(_originalHotspot), 3000);
+                }
+                _tetheringMgr = null;
+                _originalHotspot = null;
+                _temporarySsid = _temporaryPass = null;
+            }
+            catch (Exception ex)
+            {
+                EmitEvent("log", new Dictionary<string, object> { { "msg", "Hotspot cleanup failed: " + ex.Message } });
+            }
+        }
 
         private static Dictionary<string, object> CmdP2pStart(Dictionary<string, object> req)
         {
             string ssid = GetStr(req, "ssid", "");
             string pass = GetStr(req, "passphrase", "");
+            string driversDir = GetStr(req, "drivers_dir", "");
             if (string.IsNullOrEmpty(ssid))
             {
                 string rnd = Guid.NewGuid().ToString("N").Substring(0, 2);
@@ -2025,73 +3212,111 @@ namespace HonShareWinRT
             }
             if (string.IsNullOrEmpty(pass) || pass.Length < 8)
             {
-                pass = Guid.NewGuid().ToString("N").Substring(0, 8);
+                pass = Guid.NewGuid().ToString("N").Substring(0, 16);
             }
 
             string finalStatus = "";
+            string transport = "wfd";
             lock (P2pLock)
             {
                 StopP2pLocked();
 
-                _p2pListener = new WiFiDirectConnectionListener();
-                _p2pListener.ConnectionRequested += (sender, args) =>
+                // Optional decoupled Intel PIE 5GHz preferred channel hint before starting GO.
+                int preCh, preFreq;
+                WlanNative.GetCurrentChannelAndFreq(out preCh, out preFreq);
+                if (preCh >= 36 && preCh <= 165)
                 {
-                    try
-                    {
-                        var connReq = args.GetConnectionRequest();
-                        EmitEvent("p2p_connection_requested", new Dictionary<string, object>
-                        {
-                            { "device_id", connReq.DeviceInformation.Id },
-                            { "name", connReq.DeviceInformation.Name }
-                        });
-                        var dev = WaitOp(WiFiDirectDevice.FromIdAsync(connReq.DeviceInformation.Id), 5000);
-                        if (dev != null)
-                        {
-                            lock (P2pLock) { _p2pDevices.Add(dev); }
-                        }
-                    }
-                    catch { }
-                };
-
-                _p2pPub = new WiFiDirectAdvertisementPublisher();
-                _p2pPub.Advertisement.IsAutonomousGroupOwnerEnabled = true;
-                _p2pPub.Advertisement.ListenStateDiscoverability = WiFiDirectAdvertisementListenStateDiscoverability.Normal;
-                _p2pPub.Advertisement.LegacySettings.IsEnabled = true;
-                _p2pPub.Advertisement.LegacySettings.Ssid = ssid;
-                _p2pPub.Advertisement.LegacySettings.Passphrase = new PasswordCredential { Password = pass };
-
-                var ev = new ManualResetEventSlim(false);
-                _p2pPub.StatusChanged += (s, e) =>
-                {
-                    finalStatus = e.Status + "(" + e.Error + ")";
-                    if (e.Status == WiFiDirectAdvertisementPublisherStatus.Started ||
-                        e.Status == WiFiDirectAdvertisementPublisherStatus.Aborted)
-                    {
-                        ev.Set();
-                    }
-                    EmitEvent("p2p_status", new Dictionary<string, object>
-                    {
-                        { "status", e.Status.ToString() },
-                        { "error", e.Error.ToString() }
-                    });
-                };
-
-                _p2pPub.Start();
-                ev.Wait(5000);
-
-                if (_p2pPub.Status != WiFiDirectAdvertisementPublisherStatus.Started)
-                {
-                    throw new Exception("WiFiDirectAdvertisementPublisher failed to start: " + finalStatus);
+                    try { _intelPie.TrySetPreferred5GHzChannel(preCh, driversDir); } catch { }
                 }
 
-                // Read back effective SSID/Passphrase assigned by OS
-                ssid = _p2pPub.Advertisement.LegacySettings.Ssid;
-                pass = _p2pPub.Advertisement.LegacySettings.Passphrase.Password;
+                bool wfdStarted = false;
+                string wfdErr = "";
+                try
+                {
+                    _p2pListener = new WiFiDirectConnectionListener();
+                    _p2pListener.ConnectionRequested += (sender, args) =>
+                    {
+                        try
+                        {
+                            var connReq = args.GetConnectionRequest();
+                            EmitEvent("p2p_connection_requested", new Dictionary<string, object>
+                            {
+                                { "device_id", connReq.DeviceInformation.Id },
+                                { "name", connReq.DeviceInformation.Name }
+                            });
+                            var dev = WaitOp(WiFiDirectDevice.FromIdAsync(connReq.DeviceInformation.Id), 5000);
+                            if (dev != null)
+                            {
+                                lock (P2pLock) { _p2pDevices.Add(dev); }
+                            }
+                        }
+                        catch { }
+                    };
+
+                    _p2pPub = new WiFiDirectAdvertisementPublisher();
+                    _p2pPub.Advertisement.IsAutonomousGroupOwnerEnabled = true;
+                    _p2pPub.Advertisement.ListenStateDiscoverability = WiFiDirectAdvertisementListenStateDiscoverability.Normal;
+                    _p2pPub.Advertisement.LegacySettings.IsEnabled = true;
+                    _p2pPub.Advertisement.LegacySettings.Ssid = ssid;
+                    _p2pPub.Advertisement.LegacySettings.Passphrase = new PasswordCredential { Password = pass };
+
+                    var ev = new ManualResetEventSlim(false);
+                    _p2pPub.StatusChanged += (s, e) =>
+                    {
+                        finalStatus = e.Status + "(" + e.Error + ")";
+                        if (e.Status == WiFiDirectAdvertisementPublisherStatus.Started ||
+                            e.Status == WiFiDirectAdvertisementPublisherStatus.Aborted)
+                        {
+                            ev.Set();
+                        }
+                        EmitEvent("p2p_status", new Dictionary<string, object>
+                        {
+                            { "status", e.Status.ToString() },
+                            { "error", e.Error.ToString() }
+                        });
+                    };
+
+                    _p2pPub.Start();
+                    ev.Wait(5000);
+
+                    if (_p2pPub.Status == WiFiDirectAdvertisementPublisherStatus.Started)
+                    {
+                        wfdStarted = true;
+                        ssid = _p2pPub.Advertisement.LegacySettings.Ssid;
+                        pass = _p2pPub.Advertisement.LegacySettings.Passphrase.Password;
+                    }
+                    else
+                    {
+                        wfdErr = finalStatus;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    wfdErr = ex.Message;
+                }
+
+                if (!wfdStarted)
+                {
+                    // Clean up partial WFD state and fall back to Windows Mobile Hotspot
+                    // (NetworkOperatorTetheringManager), matching Honor/Huawei PC Manager.
+                    StopP2pLocked();
+                    string hsStatus;
+                    if (TryStartHotspotLocked(ssid, pass, out hsStatus))
+                    {
+                        transport = "hotspot";
+                        finalStatus = hsStatus + " (wfd fallback: " + wfdErr + ")";
+                        EmitEvent("log", new Dictionary<string, object> { { "msg", "P2P GO fell back to Windows Mobile Hotspot: " + finalStatus } });
+                    }
+                    else
+                    {
+                        throw new Exception("WiFiDirectAdvertisementPublisher failed (" + wfdErr + ") and Mobile Hotspot fallback failed (" + hsStatus + ")");
+                    }
+                }
             }
 
-            // Wait up to 2.5s for Windows to bring up the Wi-Fi Direct Virtual Adapter with IPv4 (usually 192.168.137.1)
+            // Wait up to 3.0s for Windows to bring up the Wi-Fi Direct / Hotspot Virtual Adapter with IPv4 (usually 192.168.137.1)
             string p2pMac = "", goIp = "";
-            for (int i = 0; i < 25; i++)
+            for (int i = 0; i < 30; i++)
             {
                 FindP2pAdapter(out p2pMac, out goIp);
                 if (!string.IsNullOrEmpty(goIp) && !string.IsNullOrEmpty(p2pMac)) break;
@@ -2115,7 +3340,8 @@ namespace HonShareWinRT
                 { "p2p_mac", p2pMac },
                 { "channel", ch },
                 { "freq", freq },
-                { "status", finalStatus }
+                { "status", finalStatus },
+                { "transport", transport }
             };
         }
 
@@ -2126,6 +3352,51 @@ namespace HonShareWinRT
                 StopP2pLocked();
             }
             return new Dictionary<string, object> { { "stopped", true } };
+        }
+
+        private static Dictionary<string, object> CmdP2pConnectGC(Dictionary<string, object> req)
+        {
+            string ssid = GetStr(req, "ssid", "");
+            string pass = GetStr(req, "passphrase", "");
+            int timeoutMs = GetInt(req, "timeout_ms", 15000);
+
+            Guid ifaceGuid;
+            string profileName;
+            string localIp;
+            lock (P2pLock)
+            {
+                StopGcLocked();
+                WlanNative.ConnectGcProfile(ssid, pass, timeoutMs, out ifaceGuid, out profileName, out _gcPreviousProfile, out localIp);
+                _gcIfaceGuid = ifaceGuid;
+                _gcProfileName = profileName;
+            }
+            return new Dictionary<string, object>
+            {
+                { "local_ip", localIp },
+                { "ssid", ssid },
+                { "profile", profileName },
+                { "connected", true }
+            };
+        }
+
+        private static Dictionary<string, object> CmdP2pDisconnectGC()
+        {
+            lock (P2pLock)
+            {
+                StopGcLocked();
+            }
+            return new Dictionary<string, object> { { "disconnected", true } };
+        }
+
+        private static void StopGcLocked()
+        {
+            if (_gcIfaceGuid != Guid.Empty && !string.IsNullOrEmpty(_gcProfileName))
+            {
+                WlanNative.DisconnectGcProfile(_gcIfaceGuid, _gcProfileName, _gcPreviousProfile);
+            }
+            _gcPreviousProfile = null;
+            _gcIfaceGuid = Guid.Empty;
+            _gcProfileName = "";
         }
 
         private static void StopP2pLocked()
@@ -2141,6 +3412,8 @@ namespace HonShareWinRT
                 _p2pPub = null;
             }
             _p2pListener = null;
+            ReleaseHotspotLocked();
+            try { _intelPie.TryReset(); } catch { }
         }
 
         private static void FindP2pAdapter(out string p2pMac, out string goIp)
@@ -2226,7 +3499,11 @@ namespace HonShareWinRT
             _gattClients.Clear();
             try
             {
-                lock (P2pLock) { StopP2pLocked(); }
+                lock (P2pLock)
+                {
+                    StopP2pLocked();
+                    StopGcLocked();
+                }
             }
             catch { }
         }
@@ -2261,6 +3538,22 @@ namespace HonShareWinRT
                 throw op.ErrorCode ?? new Exception("WinRT async op failed");
             }
             return op.GetResults();
+        }
+
+        private static void WaitAction(IAsyncAction action, int timeoutMs)
+        {
+            var ev = new ManualResetEventSlim(false);
+            action.Completed = (info, status) => ev.Set();
+            if (!ev.Wait(timeoutMs))
+            {
+                try { action.Cancel(); } catch { }
+                throw new TimeoutException("WinRT async action timed out after " + timeoutMs + "ms");
+            }
+            if (action.Status == AsyncStatus.Error)
+            {
+                throw action.ErrorCode ?? new Exception("WinRT async action failed");
+            }
+            action.GetResults();
         }
 
         private static string FormatMac(ulong addr, bool upperWithColons)

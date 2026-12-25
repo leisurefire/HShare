@@ -26,7 +26,9 @@ Write-Host "[1/2] Building honshare-winrt.exe..."
     /r:"$Net4\System.Runtime.InteropServices.WindowsRuntime.dll" `
     /r:"$Net4\System.Web.Extensions.dll" `
     /r:"$WinMD\Windows.Foundation.winmd" `
+    /r:"$WinMD\Windows.UI.winmd" `
     /r:"$WinMD\Windows.Devices.winmd" `
+    /r:"$WinMD\Windows.Networking.winmd" `
     /r:"$WinMD\Windows.Storage.winmd" `
     /r:"$WinMD\Windows.Security.winmd" `
     $BridgeSrc

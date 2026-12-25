@@ -20,23 +20,28 @@ import (
 
 // AdapterInfo is returned by Bridge.Info().
 type AdapterInfo struct {
-	RadioName           string `json:"radio_name"`
-	RadioVendor         string `json:"radio_vendor"`
-	RadioDriver         string `json:"radio_driver"`
-	RadioHardware       string `json:"radio_hardware"`
-	BtMac               string `json:"bt_mac"`
-	ExtAdvSupported     bool   `json:"ext_adv_supported"`
-	PeripheralSupported bool   `json:"peripheral_supported"`
-	WifiChannel         int    `json:"wifi_channel"`
-	WifiFreq            int    `json:"wifi_freq"`
-	P2pMac              string `json:"p2p_mac"`
-	P2pIP               string `json:"p2p_ip"`
-	Hostname            string `json:"hostname"`
-	IntelIoctlAvailable bool   `json:"intel_ioctl_available"`
-	IntelIoctlVendor    string `json:"intel_ioctl_vendor"`
-	IntelApiVer         int    `json:"intel_api_ver"`
-	RealtekDllAvailable bool   `json:"realtek_dll_available"`
-	RealtekDllPath      string `json:"realtek_dll_path"`
+	RadioName              string `json:"radio_name"`
+	RadioVendor            string `json:"radio_vendor"`
+	RadioDriver            string `json:"radio_driver"`
+	RadioHardware          string `json:"radio_hardware"`
+	BtMac                  string `json:"bt_mac"`
+	ExtAdvSupported        bool   `json:"ext_adv_supported"`
+	PeripheralSupported    bool   `json:"peripheral_supported"`
+	WifiChannel            int    `json:"wifi_channel"`
+	WifiFreq               int    `json:"wifi_freq"`
+	P2pMac                 string `json:"p2p_mac"`
+	P2pIP                  string `json:"p2p_ip"`
+	Hostname               string `json:"hostname"`
+	IntelIoctlAvailable    bool   `json:"intel_ioctl_available"`
+	IntelIoctlVendor       string `json:"intel_ioctl_vendor"`
+	IntelApiVer            int    `json:"intel_api_ver"`
+	RealtekIoctlAvailable  bool   `json:"realtek_ioctl_available"`
+	RealtekDllAvailable    bool   `json:"realtek_dll_available"`
+	RealtekDllPath         string `json:"realtek_dll_path"`
+	QualcommHciAvailable   bool   `json:"qualcomm_hci_available"`
+	MediaTekIoctlAvailable bool   `json:"mediatek_ioctl_available"`
+	IntelPieAvailable      bool   `json:"intel_pie_available"`
+	IntelPiePath           string `json:"intel_pie_path"`
 }
 
 // Publisher is a supplemental, non-connectable WinRT advertisement.
@@ -49,7 +54,7 @@ type Publisher struct {
 }
 
 // AdvSlot defines one coordinated BLE ADV_IND + SCAN_RSP pair for OEM multi-adv
-// backends (intel-ioctl / realtek-dll).
+// backends (native drivers or external components).
 type AdvSlot struct {
 	MfgCompany   int
 	MfgData      []byte
@@ -67,10 +72,14 @@ type AdvStartReq struct {
 	// Backend selects the BLE advertising backend:
 	//   - "winrt" (safe default): pure Windows WinRT APIs
 	//   - "intel-ioctl" (opt-in): direct Win32 IOCTL to Intel OEM BT multi-adv driver (HONOR/Huawei GUIDs)
-	//   - "realtek-dll" (opt-in): dynamic loader for locally installed RealtekBTHuawei.dll
-	//   - "auto-oem" (opt-in): tries intel-ioctl -> realtek-dll -> winrt fallback
+	//   - "realtek-ioctl" (opt-in): direct Win32 IOCTL to Realtek \\.\BtFilter driver (no DLL)
+	//   - "realtek-dll" (opt-in): decoupled dynamic loader for external RealtekBTHuawei.dll
+	//   - "qualcomm-hci" (opt-in): direct Windows BT radio IOCTL_BTH_HCI_VENDOR_COMMAND (0xFD54)
+	//   - "mediatek-ioctl" (opt-in): direct Win32 IOCTL to MediaTek \\.\mtkbtfilter driver (no DLL)
+	//   - "auto-oem" (opt-in): tries intel-ioctl -> realtek-ioctl -> qualcomm-hci -> mediatek-ioctl -> realtek-dll -> winrt fallback
 	Backend          string
 	RealtekDll       string
+	DriversDir       string
 	GattDiscoverable *bool
 	IncludeFlags     *bool
 	IntervalUnits    int
@@ -102,6 +111,15 @@ type P2pInfo struct {
 	Channel    int    `json:"channel"`
 	Freq       int    `json:"freq"`
 	Status     string `json:"status"`
+	Transport  string `json:"transport"` // "wfd" or "hotspot"
+}
+
+// P2pGCInfo is returned by Bridge.P2pConnectGC().
+type P2pGCInfo struct {
+	LocalIP   string `json:"local_ip"`
+	SSID      string `json:"ssid"`
+	Profile   string `json:"profile"`
+	Connected bool   `json:"connected"`
 }
 
 // BLEAdvMfg is one Manufacturer Specific Data section from a scanned BLE adv.
@@ -406,11 +424,23 @@ func LocateBinary(explicit string) (string, error) {
 
 // Start launches honshare-winrt.exe and waits for its ready event.
 func Start(binPath string) (*Bridge, error) {
+	return StartWithDrivers(binPath, "")
+}
+
+// StartWithDrivers gives discovery and Wi-Fi Direct the same optional directory as advertising.
+func StartWithDrivers(binPath, driversDir string) (*Bridge, error) {
 	resolved, err := LocateBinary(binPath)
 	if err != nil {
 		return nil, err
 	}
 	cmd := exec.Command(resolved)
+	if driversDir != "" {
+		path, err := filepath.Abs(driversDir)
+		if err != nil {
+			return nil, err
+		}
+		cmd.Env = append(os.Environ(), "HSHARE_DRIVERS_DIR="+path)
+	}
 	hideConsole(cmd)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -803,6 +833,9 @@ func (b *Bridge) AdvStart(req AdvStartReq) (map[string]any, error) {
 	if req.RealtekDll != "" {
 		args["realtek_dll"] = req.RealtekDll
 	}
+	if req.DriversDir != "" {
+		args["drivers_dir"] = req.DriversDir
+	}
 	if req.GattDiscoverable != nil {
 		args["gatt_discoverable"] = *req.GattDiscoverable
 	}
@@ -905,7 +938,7 @@ func (b *Bridge) AdvRearm() error {
 	}
 	var res struct{ Rearmed bool }
 	if json.Unmarshal(raw, &res) != nil || !res.Rearmed {
-		return errors.New("Intel advertising did not restart")
+		return errors.New("driver advertising did not restart")
 	}
 	return nil
 }
@@ -964,7 +997,7 @@ func (b *Bridge) P2pStart(ssid, passphrase string) (*P2pInfo, error) {
 	if passphrase != "" {
 		args["passphrase"] = passphrase
 	}
-	raw, err := b.call("p2p_start", args, 15*time.Second)
+	raw, err := b.call("p2p_start", args, 40*time.Second)
 	if err != nil {
 		return nil, err
 	}
@@ -975,9 +1008,36 @@ func (b *Bridge) P2pStart(ssid, passphrase string) (*P2pInfo, error) {
 	return &info, nil
 }
 
-// P2pStop tears down the active Wi-Fi Direct Legacy AP Group Owner.
+// P2pStop tears down the active Wi-Fi Direct Legacy AP Group Owner or fallback hotspot.
 func (b *Bridge) P2pStop() error {
-	_, err := b.call("p2p_stop", nil, 8*time.Second)
+	_, err := b.call("p2p_stop", nil, 12*time.Second)
+	return err
+}
+
+// P2pConnectGC joins a remote phone's Wi-Fi Direct Group Owner SSID as a
+// temporary WLAN Group Client (GC) and waits for a DHCP IPv4 address.
+func (b *Bridge) P2pConnectGC(ssid, passphrase string, timeoutMs int) (*P2pGCInfo, error) {
+	if timeoutMs <= 0 {
+		timeoutMs = 15000
+	}
+	raw, err := b.call("p2p_connect_gc", map[string]any{
+		"ssid":       ssid,
+		"passphrase": passphrase,
+		"timeout_ms": timeoutMs,
+	}, time.Duration(timeoutMs+5000)*time.Millisecond)
+	if err != nil {
+		return nil, err
+	}
+	var info P2pGCInfo
+	if err := json.Unmarshal(raw, &info); err != nil {
+		return nil, err
+	}
+	return &info, nil
+}
+
+// P2pDisconnectGC disconnects and removes the temporary WLAN GC profile.
+func (b *Bridge) P2pDisconnectGC() error {
+	_, err := b.call("p2p_disconnect_gc", nil, 8*time.Second)
 	return err
 }
 
