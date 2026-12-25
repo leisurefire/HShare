@@ -1,5 +1,10 @@
 # HShare release notes
 
+## HShare desktop 0.2.4 (migration build)
+
+- Retry a transient Windows GATT abort with a fresh provider before dropping optional service data or restoring Intel advertising. This includes compact mode.
+- The settings footer applies a pending advertising change. If Windows cannot take over, the user can save the Windows mode for the next launch while keeping the current session active.
+
 ## HShare desktop 0.2.3 (migration build)
 
 - Incoming prompts describe image, video and audio counts. Wi-Fi Direct supports a bounded JPEG or PNG preview. Windows supplies local thumbnails for selected pictures and videos.
