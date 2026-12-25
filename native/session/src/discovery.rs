@@ -33,6 +33,12 @@ fn available(radio: &Value, vendor: &str, key: &str) -> bool {
     radio[key] == true && (actual == vendor || actual.is_empty() && key != "realtek_dll_available")
 }
 
+pub fn driver_matches(choice: &str, radio: &Value) -> bool {
+    OEM.iter().any(|&(id, vendor, key)| {
+        (choice == "auto" || choice == id) && available(radio, vendor, key)
+    })
+}
+
 pub fn normalize(mut radio: Value) -> Value {
     for (_, vendor, key) in OEM {
         let name = if key == "realtek_dll_available" {
@@ -172,7 +178,7 @@ pub fn apply(
     (note.clone(), Err(note))
 }
 
-// A saved vendor preference can fall back to Windows. Only "auto"
+// Never fall back from a driver to an uncorrelated WinRT advertisement. Only "auto"
 // authorizes trying another available OEM backend on the same radio.
 pub fn run(
     ui: Ui,
@@ -220,7 +226,21 @@ pub fn run(
                     );
                 }
             }
-            order.extend([("winrt", "compat"), ("winrt", "single-legacy")]);
+            if matches!(choice, "winrt-compat" | "") {
+                order.extend([("winrt", "compat"), ("winrt", "single-legacy")]);
+            } else if order.is_empty() {
+                let reason = notes
+                    .first()
+                    .map(String::as_str)
+                    .unwrap_or_else(|| {
+                        ui.t(
+                            "没有匹配的蓝牙增强接口，可改用同 WLAN 分享文件。",
+                            "No matching Bluetooth driver. Use Same WLAN to share files.",
+                        )
+                    })
+                    .to_owned();
+                return (reason.clone(), Err(reason));
+            }
         }
     }
     let mut first = None;
@@ -272,19 +292,19 @@ mod tests {
             ("auto", &mtk, false, "", "mediatek-ioctl"),
             ("winrt-compat", &intel, false, "", "compat"),
             ("winrt-compact", &intel, false, "", "compact"),
-            ("auto", &intel, true, "", "compat"),
-            ("intel-ioctl", &rtk, false, "", "compat"),
-            ("realtek-dll", &intel, false, "", "compat"),
-            ("auto", &unknown, false, "", "compat"),
-            ("auto", &intel, false, "slots", "intel-ioctl compat"),
+            ("auto", &intel, true, "", ""),
+            ("intel-ioctl", &rtk, false, "", ""),
+            ("realtek-dll", &intel, false, "", ""),
+            ("auto", &unknown, false, "", ""),
+            ("auto", &intel, false, "slots", "intel-ioctl"),
+            ("realtek-dll", &rtk, false, "realtek-dll", "realtek-dll"),
             (
-                "realtek-dll",
-                &rtk,
+                "winrt-compat",
+                &intel,
                 false,
-                "realtek-dll",
-                "realtek-dll compat",
+                "partial",
+                "compat single-legacy",
             ),
-            ("auto", &intel, true, "partial", "compat single-legacy"),
             (
                 "winrt-compat",
                 &intel,
@@ -292,13 +312,7 @@ mod tests {
                 "publisher",
                 "compat single-legacy",
             ),
-            (
-                "auto",
-                &intel,
-                false,
-                "all",
-                "intel-ioctl compat single-legacy",
-            ),
+            ("auto", &intel, false, "all", "intel-ioctl"),
             ("invalid", &intel, false, "invalid", ""),
         ] {
             let mut calls = vec![];
@@ -323,7 +337,11 @@ mod tests {
             assert_eq!(calls.join(" "), want);
             assert_eq!(
                 res.is_err(),
-                matches!(fail, "all" | "invalid" | "publisher")
+                want.is_empty()
+                    || matches!(
+                        fail,
+                        "all" | "invalid" | "publisher" | "slots" | "realtek-dll"
+                    )
             );
             assert!(calls.len() <= 1 || !note.is_empty());
         }

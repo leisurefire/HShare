@@ -160,13 +160,21 @@ impl Core {
     /// Take mode and destinations under one lock. A phone's background CoAP
     /// announcements can enrich a later BLE match but are not a send target.
     pub fn desktop_status(&self) -> Value {
+        let available = self.radio_info()["advertising_ready"] == true;
         let mut d = self.data.lock().unwrap();
         let mut status = d.status.clone();
         let peers = if d.cfg["wlan"] == true {
             d.wlan_peers.clone()
         } else {
             let mut peers = d.peers.list();
-            peers.retain(|p| p["Waiting"] != true);
+            let lan_only = d.cfg["backend"] == "desktop" && !available && d.cfg["hidden"] != true;
+            peers.retain(|p| {
+                p["Waiting"] != true
+                    && (!lan_only
+                        || s(p, "bleAddr").is_empty()
+                        || peers::real(p)
+                        || port(p, "udpPort") != 0)
+            });
             peers
         };
         status["Peers"] = Value::Array(peers);
@@ -663,7 +671,20 @@ impl Core {
             }
         }
         if ble {
-            return self.radio()?.send(d.clone(), id, files);
+            let cfg = self.config();
+            if cfg["backend"] == "desktop"
+                && cfg["hidden"] != true
+                && self.radio_info()["advertising_ready"] != true
+            {
+                if port(d, "udpPort") == 0 {
+                    return Err(self.tr(
+                        "蓝牙广播不可用，请改用同 WLAN。",
+                        "Bluetooth advertising is unavailable. Try Same WLAN.",
+                    ));
+                }
+            } else {
+                return self.radio()?.send(d.clone(), id, files);
+            }
         }
         let addr = SocketAddr::new(
             s(d, "ip").parse().map_err(|_| "Invalid IP")?,

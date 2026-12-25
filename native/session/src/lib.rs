@@ -422,6 +422,22 @@ impl Session {
         result
     }
     fn switch_locked(&self, choice: &str, conflict: bool) -> Result<(), String> {
+        // A PC with no matching driver can still share over a trusted WLAN.
+        // Restoring visibility or leaving WLAN must not require a BLE publisher.
+        if !choice.starts_with("winrt")
+            && !choice.is_empty()
+            && !discovery::driver_matches(choice, &self.info())
+        {
+            self.stop_adv()?;
+            self.status.lock().unwrap()["discovery_note"] = self
+                .ui()
+                .t(
+                    "未匹配到所选驱动。请检查广播方式或改用同 WLAN。",
+                    "No matching driver. Check the advertising mode or use Same WLAN.",
+                )
+                .into();
+            return self.restart_scan();
+        }
         let (note, result) = discovery::run(
             self.ui(),
             choice,

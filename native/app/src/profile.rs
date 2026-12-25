@@ -10,16 +10,21 @@ pub const ALLOW: &str = "always-allow-receive";
 pub const FOCUS: &str = "focus-during-fullscreen";
 pub const HIDDEN: &str = "hidden";
 pub const MODES: &[&str] = &[
-    "winrt-compat",
-    "winrt",
     "auto",
-    "winrt-compact",
     "intel-ioctl",
     "realtek-ioctl",
     "qualcomm-hci",
     "mediatek-ioctl",
     "realtek-dll",
 ];
+pub fn saved_mode(saved: &str) -> &'static str {
+    MODES
+        .iter()
+        .copied()
+        .find(|&m| m == saved.trim())
+        .unwrap_or("auto")
+}
+
 #[derive(Clone, Deserialize, Serialize, Debug, PartialEq)]
 #[serde(rename_all = "PascalCase")]
 pub struct Profile {
@@ -121,6 +126,13 @@ pub fn marker(dir: &Path, key: &str, value: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn saved_mode_only_selects_supported_drivers() {
+        for legacy in ["", "winrt", "winrt-compat", "winrt-compact", "unknown"] {
+            assert_eq!(saved_mode(legacy), "auto");
+        }
+        assert_eq!(saved_mode("intel-ioctl\r\n"), "intel-ioctl");
+    }
     #[test]
     fn old_alias_is_private() {
         let old: Profile =

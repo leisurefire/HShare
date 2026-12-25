@@ -24,10 +24,7 @@
  }
  let radio=$derived(model?.Radio),conflict=$derived(!!model?.Check.Conflicts?.length)
  const hints:Record<string,string>={
-  auto:tr('优先尝试与蓝牙适配器匹配的 Intel、Realtek、Qualcomm 或 MediaTek 驱动。Realtek 还可使用配套组件。遇到服务冲突或无法启动时，改用 Windows 广播。'),
-  'winrt-compat':tr('使用系统接口广播设备标识，并尝试附加设备名及关联信息。'),
-  'winrt-compact':tr('查找时广播电脑简称。发送前会临时切换广播，结束后恢复。'),
-  winrt:tr('使用系统基础广播。部分手机可能看不到这台电脑。'),
+  auto:tr('自动匹配当前蓝牙设备的增强接口。没有可用接口时，可选择同 WLAN 发送文件。'),
   'intel-ioctl':tr('使用本机 Intel 驱动提供的多广播接口。'),
   'realtek-ioctl':tr('直接调用本机 Realtek BtFilter 驱动多广播接口，无需厂商 DLL。'),
   'qualcomm-hci':tr('通过 Windows 原生 HCI 接口调用 Qualcomm 多广播指令，无需厂商 DLL。'),
@@ -40,7 +37,6 @@
   'realtek-dll':'realtek_available'
  }
  let detected=$derived(Object.keys(enhancedModes).filter(id=>radio?.[enhancedModes[id]]))
- const names:Record<string,string>={identity_ext:tr('设备名称'),identity_legacy:tr('设备简称'),correlation_ext:tr('设备关联'),correlation_legacy:tr('设备关联'),legacyHash_legacy:tr('设备识别'),summary_legacy:tr('设备摘要')}
  const scans:Record<string,string>={ActiveExtended:tr('主动扫描 · 扩展'),Active:tr('主动扫描'),Passive:tr('被动扫描'),Retrying:tr('正在自动重试'),Stopped:tr('已停止')}
  let visibility=$derived(model?.Invisible?'hidden':'all')
  async function setVisibility(value:string){
@@ -74,12 +70,11 @@
  let requested=$state('')
  let selection=$derived.by(()=>{
   const id=requested||model.Preference
-  return ['auto','winrt','winrt-compat','winrt-compact',...detected].includes(id)?id:'winrt-compat'
+  return detected.includes(id)?id:'auto'
  })
- let pendingMode=$derived(page==='sharing'&&!lanSelected&&!model.LAN&&requested!==''&&selection!==model.Preference)
+ let pendingMode=$derived(page==='sharing'&&!lanSelected&&!model.LAN&&detected.length>0&&requested!==''&&selection!==model.Preference)
  let applying=$state('')
- let failedMode=$state('')
- let blocked=$derived(busy||sending||model.Invisible||!selection||(conflict&&detected.includes(selection)))
+ let blocked=$derived(busy||sending||model.Invisible||!selection||conflict)
  onMount(()=>{
   navigate(initialPage)
   listNetworks()
@@ -91,25 +86,15 @@
   openingServices=true
   try{await act('OpenServices')}finally{openingServices=false}
  }
- async function saveStartup(){
-  if(!failedMode||busy)return
-  busy=true
-  try{
-   await call('SaveStartupDiscovery',failedMode)
-   failedMode='';result=''
-  }catch(e){fail(e)}
-  finally{await refresh();busy=false}
- }
  async function configure(mode:string,quiet=false){
   if(busy)return
-  busy=true;result='';applying=mode;failedMode=''
+  busy=true;result='';applying=mode
   try{
    if(mode)await call('SetDiscovery',mode)
    else await call('Recheck')
    result=mode?tr('已应用并记住选择'):quiet?'':tr('已重新检测')
   }catch(e){
    fail(e)
-   if(mode.startsWith('winrt'))failedMode=mode
   }
   finally{await refresh();if(mode)requested='';applying='';busy=false}
  }
@@ -232,34 +217,24 @@
     <p>{tr('Windows 可能会请求管理员授权。HShare 不会自动停止服务。')}</p>
     </div>
    {/if}
+   {#if detected.length}
    <div class="choice">
     <label for="broadcast">{tr('蓝牙广播方式')}</label>
-    <select id="broadcast" value={selection} onchange={e=>{requested=e.currentTarget.value;result='';failedMode=''}} disabled={busy||sending}>
+    <select id="broadcast" value={selection} onchange={e=>{requested=e.currentTarget.value;result=''}} disabled={busy||sending}>
      <option value="auto">{tr('自动选择（含增强）')}</option>
      {#each detected as id}<option value={id}>{labels[id]}</option>{/each}
-     <option value="winrt-compat">{tr('Windows 兼容（实验）')}</option>
-     <option value="winrt-compact">{tr('精简广播')}</option>
-     <option value="winrt">{tr('Windows 标准')}</option>
     </select>
    </div>
    <p>{model?.Invisible?tr('请先切回所有人可发现，再更改广播方式。'):hints[selection]}</p>
    <div class="line"><small>{tr('蓝牙查找')} · {scans[radio?.scan_status]||radio?.scan_status||tr('未就绪')}</small><button class="primary" disabled={blocked} onclick={()=>configure(selection)}>{selection===model?.Preference?tr('重新启用'):tr('应用')}</button></div>
-   {#if !busy&&failedMode&&radio?.discovery_note&&model.NextPreference!==failedMode}
-    <button disabled={sending} onclick={saveStartup}>{tr('下次启动使用')} · {labels[failedMode]}</button>
-   {/if}
-   {#if model.NextPreference}
-    <p>{tr('下次启动使用')} · {labels[model.NextPreference]} · {tr('请从托盘退出 HShare 后重新打开。')}</p>
+   {:else}
+    <p>{tr('未检测到可用的蓝牙增强接口。请在上方选择同 WLAN，通过同一网络分享文件。')}</p>
    {/if}
    {#if radio?.gatt_error}<p class="warning">{radio.gatt_error}</p>{/if}
-   {#if radio?.gatt_reduced}<p>{tr('已减少接收服务的附加数据，主广播仍在运行。')}</p>{/if}
    {#if radio?.discovery_note}<p>{tr('详见下方广播诊断信息。')}</p>{/if}
-   {#if radio?.gatt_status==='StartedWithoutAllAdvertisementData'}<p class="warning">{tr('系统未能广播全部数据，手机可能无法识别电脑。')}</p>{/if}
-   {#if mode==='winrt-compat'&&!Object.values(radio?.supplemental??{}).some(status=>status.startsWith('Started('))}
-    <p class="warning">{tr('未启动附加广播，当前仅使用基础广播和局域网发现。')}</p>
-   {/if}
    <details>
     <summary>{tr('手机找不到电脑？')}</summary>
-    <p>{tr('两端开启 WLAN 和蓝牙。解锁手机，打开分享面板并选择所有人可见。可尝试 Windows 兼容或自动选择，列表只显示与当前蓝牙适配器匹配的增强模式。')}</p>
+    <p>{tr('两端开启 WLAN 和蓝牙。解锁手机，打开分享面板并选择所有人可见。列表仅显示匹配的增强接口。')}</p>
     {#if !conflict}<p>{tr('未发现已知分享服务进程。')}{model?.Check.Trays?.length?tr('检测到管家组件，如仍有问题可从托盘退出管家。'):''}</p>{/if}
     {#if model?.Check.Warning}<p>{model.Check.Warning}</p>{/if}
     <button disabled={openingServices} onclick={openServices}>{openingServices?tr('正在打开…'):tr('打开 Windows 服务')}</button>
@@ -284,10 +259,6 @@
      {#if radio?.intel_pie_available}<div>Intel Wi-Fi PIE · {tr('已检测到可选组件，WLAN 直连时尝试优化 5 GHz 信道。')}</div><div>{radio.intel_pie_path||''}</div>{/if}
      <div>{tr('自定义扫描响应')} · {radio?.slots?tr('已通过增强接口提交'):tr('系统接口未开放')}</div>
      {#if radio?.discovery_note}<div>{tr('选择记录')} · {radio.discovery_note}</div>{/if}
-     {#if mode==="winrt-compat"}<div>{tr('附加广播启动结果')}</div>{/if}
-     {#each Object.entries(radio?.supplemental??{}) as [name,status]}
-      <div>{names[name]??name} · {name.endsWith('_ext')?tr('扩展'):tr('传统')} · {status}</div>
-     {/each}
      {#if model?.Stage}<div>{tr('最近进度')} · {model.Stage}</div>{/if}
      <div>{tr('广播启动仅代表系统已接受，请在手机分享面板确认电脑是否可见。')}</div>
      <div>HShare {version}</div>

@@ -78,17 +78,20 @@ impl Desktop {
         };
         let (p, warning) = Profile::load(&dir, default);
         let saved = fs::read_to_string(dir.join("discovery.txt")).unwrap_or_default();
-        let choice = MODES
-            .iter()
-            .copied()
-            .find(|&mode| mode == saved.trim())
-            .unwrap_or("winrt-compat");
+        let choice = profile::saved_mode(&saved);
         let hidden = !matches!(fs::symlink_metadata(dir.join(HIDDEN)),Err(ref e) if e.kind()==std::io::ErrorKind::NotFound);
         let respect = !profile::enabled(&dir, FOCUS);
+        let manufacturer = windows_registry::LOCAL_MACHINE
+            .open(r"HARDWARE\DESCRIPTION\System\BIOS")
+            .and_then(|key| key.get_string("SystemManufacturer"))
+            .unwrap_or_default();
+        let nonce = uuid::Uuid::new_v4();
+        let share_nonce = u16::from_be_bytes([nonce.as_bytes()[0], nonce.as_bytes()[1]]) | 0x0101;
         let core = Core::new(json!({
+            "manufacturer":manufacturer,"share_nonce":share_nonce,
             "device":p.device,"nickname":p.nickname(),"folder":p.folder,"cache":cache,"summary":discovery::summary(&format!("{host}|{host}")),
             "choice":choice,"auto_accept":profile::enabled(&dir,ALLOW),"hidden":hidden,"english":english(),"require_session":true,
-            "backend":"desktop","mode":"compat","stack":"dual","ble":true,"active":true,"coap":true,"type":3,"tcp":0,"udp":16777,
+            "backend":"desktop","mode":"single-legacy","stack":"dual","ble":true,"active":true,"coap":true,"type":3,"tcp":0,"udp":16777,
         }));
         if !warning.is_empty() {
             core.event("error", json!(warning))
@@ -134,7 +137,7 @@ impl Desktop {
         let files:Vec<_>=self.selection.lock().unwrap().iter().map(|item|json!({"ID":item.id,"Name":item.file.name,"Size":item.file.size,"Directory":item.directory})).collect();
         let state = json!({"Alias":p.alias,"ShareNickname":p.share_nickname,"Name":p.device,"Folder":p.folder,
             "AlwaysAllow":c["auto_accept"],"RespectFullscreen":self.respect.load(Ordering::Acquire),"Invisible":c["hidden"],
-            "Preference":c["choice"],"NextPreference":c["next_choice"],"Check":*self.check.lock().unwrap(),"Radio":radio,"Bluetooth":radio["enabled"]==true,
+            "Preference":c["choice"],"Check":*self.check.lock().unwrap(),"Radio":radio,"Bluetooth":radio["enabled"]==true,
             "Ready":self.ready.load(Ordering::Acquire),"Failure":*self.failure.lock().unwrap(),"Mica":shell::mica(),
             "Tasks":self.core.tasks(),"Files":files,"Requests":requests});
         if let Value::Object(fields) = state {
@@ -187,7 +190,7 @@ impl Desktop {
             }
         } else if cfg["hidden"] != true
             && (old.device != p.device || old.nickname() != p.nickname())
-            && self.core.radio_info()["enabled"] == true
+            && self.core.radio_info()["advertising_ready"] == true
         {
             self.core.switch(s(&cfg, "choice"), self.inspect())?
         }
@@ -343,23 +346,13 @@ impl Desktop {
                         }
                     }
                     "DiscoverNow" => self.core.discover()?,
-                    "SaveStartupDiscovery" => {
-                        let mode = arg(0);
-                        if !matches!(mode, "winrt" | "winrt-compat" | "winrt-compact") {
-                            return Err(tr("不支持的发现模式", "Unsupported discovery mode").into());
-                        }
-                        profile::atomic(&self.dir, "discovery.txt", mode.as_bytes())?;
-                        self.core.set("next_choice", json!(mode))
-                    }
                     "SetDiscovery" => {
                         let mode = arg(0);
                         if !MODES.contains(&mode) {
                             return Err(tr("不支持的发现模式", "Unsupported discovery mode").into());
                         }
                         let conflict = self.inspect();
-                        if conflict
-                            && !matches!(mode, "auto" | "winrt" | "winrt-compat" | "winrt-compact")
-                        {
+                        if conflict {
                             return Err(tr(
                                 "请先退出相关分享服务，再重新检测",
                                 "Close other sharing services and check again.",
@@ -367,8 +360,7 @@ impl Desktop {
                             .into());
                         }
                         self.core.switch(mode, conflict)?;
-                        profile::atomic(&self.dir, "discovery.txt", mode.as_bytes())?;
-                        self.core.set("next_choice", Value::Null)
+                        profile::atomic(&self.dir, "discovery.txt", mode.as_bytes())?
                     }
                     _ => return Err(format!("Unknown desktop command {name}")),
                 }
@@ -710,6 +702,8 @@ fn test_webview() {
             d.ready.store(true,Ordering::Release);
             d.core.event("peer",json!({"ip":"192.0.2.1","udid":"test","deviceType":0,"nickname":"Background phone","summary":"coap"}));
             d.core.event("peer",json!({"bleAddr":"01","deviceType":0,"nickname":"1122334455AA","summary":"1122334455AA","bleSummary":"1122334455AA"}));
+            // With no radio, only the companion with a live LAN route is selectable.
+            d.core.event("peer",json!({"ip":"192.0.2.2","port":16778,"udpPort":16777,"deviceType":3,"nickname":"LAN peer","summary":"companion"}));
             app.manage(d);
             let _window=create_window(app.handle(),"",false)?;
             let handle=app.handle().clone();
@@ -726,7 +720,7 @@ fn test_webview() {
                             if(!m.Name||!m.Ready||m.AlwaysAllow||m.Invisible||!m.RespectFullscreen||m.Requests.length)throw Error('Invalid snapshot');
                             if(document.body.dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,cancelable:true})))throw Error('Context menu');
                             if(document.querySelector('.detail b').innerText!==m.Name)throw Error('Name mismatch');
-                            if(m.Peers.length!==1||document.querySelectorAll('.device').length!==1||document.body.innerText.includes('Background phone'))throw Error('Unexpected discovery row');
+                            if(m.Peers.length!==1||m.Peers[0].nickname!=='LAN peer'||document.querySelectorAll('.device').length!==1||document.body.innerText.includes('Background phone'))throw Error('Unexpected discovery row');
                             document.querySelector('.modes button:last-child').click();
                             await new Promise(r=>setTimeout(r,40));
                             if(!document.querySelector('textarea'))throw Error('Mode switch');

@@ -68,13 +68,13 @@ fn failure_reason(reason: &str) -> String {
     let has = |a: &str| lower.contains(a);
     if has("previewok=false") {
         tr(
-            "手机在确认预览前拒绝了请求，可能没有显示弹窗。",
-            "The phone declined before confirming the preview.",
+            "对端在预览确认前返回拒绝，无法判断是否显示了接收提示。",
+            "The other device rejected the request before acknowledging the preview. A prompt may not have appeared.",
         )
     } else if has("previewok=true") && has("reject") {
         tr(
-            "手机已确认预览，但未同意接收。",
-            "The phone confirmed the preview but did not accept.",
+            "对端已回执预览，随后返回拒绝。接收提示可能未显示。",
+            "The other device acknowledged the preview and then rejected the request. A prompt may not have appeared.",
         )
     } else if has("declined") || has("rejected") {
         tr("对方未同意接收。", "The recipient declined the transfer.")
