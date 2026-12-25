@@ -540,7 +540,10 @@ fn main() -> ExitCode {
     };
     let args: Vec<_> = it.collect();
     if command == "version" {
-        println!("honshare 1.0.0 (protocol honorshare v2)");
+        println!(
+            "honshare {} (protocol honorshare v2)",
+            env!("CARGO_PKG_VERSION")
+        );
         return ExitCode::SUCCESS;
     }
     if matches!(command.as_str(), "-h" | "--help" | "help")
