@@ -8,12 +8,14 @@ use ring::digest::{digest, SHA256};
 use serde_json::{json, Value};
 use std::{
     fs,
-    io::{self, Read, Write},
+    io::{self, BufWriter, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
     path::Path,
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(50);
 
 const META: u16 = 1;
 const CHUNK: u16 = 2;
@@ -190,6 +192,7 @@ fn send(
     }
     data.json(META, meta)?;
     let mut done = 0u64;
+    let mut last_emit = Instant::now() - PROGRESS_INTERVAL;
     let mut payload = Vec::new();
     let mut buf = vec![0; 256 << 10];
     if text.is_none() {
@@ -202,7 +205,10 @@ fn send(
                 data.write(CHUNK, &buf[..n])?;
                 done += n as u64;
                 left -= n as u64;
-                (host.event)("task", json!({"id":id,"done":done}));
+                if last_emit.elapsed() >= PROGRESS_INTERVAL || left == 0 {
+                    (host.event)("task", json!({"id":id,"done":done}));
+                    last_emit = Instant::now();
+                }
             }
             ensure!(
                 file.metadata()?.len() == f.size,
@@ -341,10 +347,15 @@ fn receive_data(mut data: Data, host: &Host, id: &str, kind: &str) -> Result<()>
     }
     (host.event)("task", json!({"id":id,"files":names,"bytes":total}));
     let mut done = 0u64;
+    let mut last_emit = Instant::now() - PROGRESS_INTERVAL;
     for (i, f) in files.iter().enumerate() {
         let size = f["task_fileSize"].as_u64().unwrap();
         let result = (|| -> Result<()> {
-            let mut out = storage::partial(dir)?;
+            let tmp = storage::partial(dir)?;
+            if size > 0 {
+                let _ = tmp.as_file().set_len(size);
+            }
+            let mut out = BufWriter::with_capacity(256 << 10, tmp);
             let mut left = size;
             while left > 0 {
                 data.read(CHUNK, &mut buf)?;
@@ -355,8 +366,12 @@ fn receive_data(mut data: Data, host: &Host, id: &str, kind: &str) -> Result<()>
                 out.write_all(&buf)?;
                 left -= buf.len() as u64;
                 done += buf.len() as u64;
-                (host.event)("task", json!({"id":id,"done":done}));
+                if last_emit.elapsed() >= PROGRESS_INTERVAL || left == 0 {
+                    (host.event)("task", json!({"id":id,"done":done}));
+                    last_emit = Instant::now();
+                }
             }
+            let out = out.into_inner().map_err(|e| e.into_error())?;
             if let Some(t) = f["task_mtime"]
                 .as_u64()
                 .filter(|n| *n > 0)

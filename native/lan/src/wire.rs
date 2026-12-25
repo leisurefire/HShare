@@ -278,18 +278,71 @@ pub fn open12(key: &Key, data: &[u8]) -> io::Result<Vec<u8>> {
     open!(Aes256Gcm, key, nonce, b"", sealed)
 }
 
+/// Pre-expanded AES-128-GCM cipher for DFile chunk encryption/decryption.
+/// Avoids expanding the AES key schedule and allocating intermediate buffers
+/// for every 1422-byte chunk.
+pub struct DfileCipher {
+    cipher: Aes128Gcm,
+}
+
+impl DfileCipher {
+    const AAD: [u8; 64] = [b'A'; 64];
+
+    pub fn new(key: &Key) -> Self {
+        Self {
+            cipher: Aes128Gcm::new_from_slice(&key[..16]).expect("key size"),
+        }
+    }
+
+    /// Encrypts `plain` in-place into `out`, appending the 16-byte tag and
+    /// trailing 12-byte nonce.
+    pub fn seal_into(&self, plain: &[u8], out: &mut Vec<u8>) {
+        let nonce = random::<12>();
+        let start = out.len();
+        out.extend_from_slice(plain);
+        let tag = self
+            .cipher
+            .encrypt_in_place_detached((&nonce).into(), &Self::AAD, &mut out[start..])
+            .expect("in-memory encryption");
+        out.extend_from_slice(&tag);
+        out.extend_from_slice(&nonce);
+    }
+
+    pub fn seal(&self, plain: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(plain.len() + 28);
+        self.seal_into(plain, &mut out);
+        out
+    }
+
+    /// Decrypts a DFile payload (ciphertext || 16-byte tag || 12-byte nonce)
+    /// into `out`, reusing its allocation.
+    pub fn open_into(&self, data: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
+        let (sealed, nonce) = data
+            .split_last_chunk::<12>()
+            .ok_or_else(|| bad("truncated DFile frame"))?;
+        let (ciphertext, tag) = sealed
+            .split_last_chunk::<16>()
+            .ok_or_else(|| bad("truncated DFile frame"))?;
+        out.clear();
+        out.extend_from_slice(ciphertext);
+        self.cipher
+            .decrypt_in_place_detached(nonce.into(), &Self::AAD, out.as_mut_slice(), tag.into())
+            .map_err(|_| bad("integrity check failed"))
+    }
+
+    pub fn open(&self, data: &[u8]) -> io::Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(data.len().saturating_sub(28));
+        self.open_into(data, &mut out)?;
+        Ok(out)
+    }
+}
+
 /// DFile uses the first half of its key and puts the nonce last.
 pub fn seal_dfile(key: &Key, data: &[u8]) -> Vec<u8> {
-    let nonce = random::<12>();
-    let mut out = seal!(Aes128Gcm, &key[..16], &nonce, &[b'A'; 64], data);
-    out.extend(nonce);
-    out
+    DfileCipher::new(key).seal(data)
 }
 pub fn open_dfile(key: &Key, data: &[u8]) -> io::Result<Vec<u8>> {
-    let (sealed, nonce) = data
-        .split_last_chunk::<12>()
-        .ok_or_else(|| bad("truncated DFile frame"))?;
-    open!(Aes128Gcm, &key[..16], nonce, &[b'A'; 64], sealed)
+    DfileCipher::new(key).open(data)
 }
 
 /// What both sides know after the handshake.

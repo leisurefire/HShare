@@ -6,7 +6,7 @@ use crate::{
 };
 use std::{
     collections::HashSet,
-    io::{self, Write},
+    io::{self, BufWriter, Write},
     path::{Path, PathBuf},
 };
 use tempfile::{Builder, NamedTempFile, TempPath};
@@ -98,7 +98,7 @@ fn safe_name(raw: &str) -> String {
 pub struct Staged {
     raw: String,
     folder: PathBuf,
-    open: Option<NamedTempFile>,
+    open: Option<BufWriter<NamedTempFile>>,
     closed: Option<TempPath>,
 }
 
@@ -116,18 +116,23 @@ impl Staged {
     }
 
     /// The file exists only from its first byte on, and its handle closes with
-    /// the last: a batch can have thousands.
+    /// the last: a batch can have thousands. Uses a 256 KiB write buffer so
+    /// 1422-byte DFile chunks coalesce into sequential disk writes.
     pub fn write(&mut self, data: &[u8], last: bool) -> io::Result<()> {
         if self.open.is_none() {
             let mut file = Builder::new();
             file.prefix(".nekodrop-").suffix(".part");
-            self.open = Some(file.tempfile_in(&self.folder)?);
+            let tmp = file.tempfile_in(&self.folder)?;
+            self.open = Some(BufWriter::with_capacity(256 << 10, tmp));
         }
         if let Some(file) = &mut self.open {
             file.write_all(data)?;
         }
         if last {
-            self.closed = self.open.take().map(NamedTempFile::into_temp_path);
+            if let Some(writer) = self.open.take() {
+                let tmp = writer.into_inner().map_err(|e| e.into_error())?;
+                self.closed = Some(tmp.into_temp_path());
+            }
         }
         Ok(())
     }

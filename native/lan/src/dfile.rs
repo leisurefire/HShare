@@ -2,7 +2,7 @@
 //! DFile over TCP: the encrypted file channel.
 use crate::{
     files::{Outgoing, Staged},
-    wire::{self, bad, open_dfile, seal_dfile, Key},
+    wire::{self, bad, DfileCipher, Key},
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -23,6 +23,7 @@ pub const MAX_FILES: usize = u16::MAX as usize;
 /// Data chunks are numbered in 32 bits.
 pub const MAX_FILE: u64 = (CHUNK as u64) << 32;
 const IDLE: Duration = Duration::from_secs(60);
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(50);
 
 const HEADERS: u8 = 1;
 const REQUEST: u8 = 2;
@@ -65,17 +66,17 @@ impl Frame {
     }
 
     /// Control frames are encrypted whole, behind a timestamp.
-    fn seal(mut self, key: &Key) -> Vec<u8> {
+    fn seal(mut self, cipher: &DfileCipher) -> Vec<u8> {
         static START: OnceLock<Instant> = OnceLock::new();
         let now = START.get_or_init(Instant::now).elapsed().as_micros() as u64;
         let mut plain = now.to_be_bytes().to_vec();
         plain.extend(self.pack());
-        self.payload = seal_dfile(key, &plain);
+        self.payload = cipher.seal(&plain);
         self.pack()
     }
 
-    fn open(&self, key: &Key) -> io::Result<Vec<u8>> {
-        let mut plain = open_dfile(key, &self.payload)?;
+    fn open(&self, cipher: &DfileCipher) -> io::Result<Vec<u8>> {
+        let mut plain = cipher.open(&self.payload)?;
         let body = plain.split_off(plain.len().min(16));
         let same = Self {
             payload: body,
@@ -153,35 +154,58 @@ fn pack_ids(ids: &[u16]) -> Vec<u8> {
     ids.iter().flat_map(|i| i.to_be_bytes()).collect()
 }
 
-fn seal_chunk(
-    key: &Key,
+struct ChunkMeta {
     file: u16,
     sequence: u32,
     transaction: u16,
     flags: u8,
-    data: &[u8],
-) -> Vec<u8> {
-    let mut plain = file.to_be_bytes().to_vec();
-    plain.extend(sequence.to_be_bytes());
-    let mut payload = plain.clone();
-    plain.extend(transaction.to_be_bytes());
-    plain.extend(data);
-    payload.extend(seal_dfile(key, &plain));
-    let mut frame = Frame::new(DATA, transaction, payload);
-    frame.flags = flags;
-    frame.pack()
 }
 
-fn open_chunk(key: &Key, frame: &Frame, sequence: u32) -> io::Result<Vec<u8>> {
-    let mut plain = open_dfile(key, frame.payload.get(6..).unwrap_or_default())?;
-    let data = plain.split_off(plain.len().min(8));
-    let mut expected = frame.payload[..2].to_vec();
-    expected.extend(sequence.to_be_bytes());
-    expected.extend(frame.transaction.to_be_bytes());
-    if plain != expected || frame.payload[..6] != expected[..6] {
+fn seal_chunk_into(
+    cipher: &DfileCipher,
+    meta: ChunkMeta,
+    data: &[u8],
+    plain_buf: &mut Vec<u8>,
+    frame_buf: &mut Vec<u8>,
+) {
+    plain_buf.clear();
+    plain_buf.extend_from_slice(&meta.file.to_be_bytes());
+    plain_buf.extend_from_slice(&meta.sequence.to_be_bytes());
+    plain_buf.extend_from_slice(&meta.transaction.to_be_bytes());
+    plain_buf.extend_from_slice(data);
+
+    let payload_len = (6 + plain_buf.len() + 28) as u16;
+    frame_buf.clear();
+    frame_buf.extend_from_slice(&[DATA, meta.flags, 0, 0]);
+    frame_buf.extend_from_slice(&meta.transaction.to_be_bytes());
+    frame_buf.extend_from_slice(&payload_len.to_be_bytes());
+    frame_buf.extend_from_slice(&plain_buf[..6]);
+    cipher.seal_into(plain_buf, frame_buf);
+}
+
+fn open_chunk_into<'a>(
+    cipher: &DfileCipher,
+    frame: &Frame,
+    sequence: u32,
+    scratch: &'a mut Vec<u8>,
+) -> io::Result<&'a [u8]> {
+    cipher.open_into(frame.payload.get(6..).unwrap_or_default(), scratch)?;
+    let mut expected = [0u8; 8];
+    expected[..2].copy_from_slice(
+        frame
+            .payload
+            .get(..2)
+            .ok_or_else(|| bad("unexpected DFile chunk"))?,
+    );
+    expected[2..6].copy_from_slice(&sequence.to_be_bytes());
+    expected[6..8].copy_from_slice(&frame.transaction.to_be_bytes());
+    if scratch.len() < 8
+        || scratch[..8] != expected
+        || frame.payload.get(..6) != Some(&expected[..6])
+    {
         return Err(bad("unexpected DFile chunk"));
     }
-    Ok(data)
+    Ok(&scratch[8..])
 }
 
 /// 3: the last chunk of a file, 0: the first, 1: any other.
@@ -198,14 +222,15 @@ fn chunk_flags(first: bool, last: bool) -> u8 {
 pub struct Sender {
     out: BufWriter<tokio::net::tcp::OwnedWriteHalf>,
     controls: mpsc::Receiver<io::Result<Frame>>,
-    key: Key,
+    cipher: DfileCipher,
 }
 
 impl Sender {
     pub async fn open(stream: TcpStream, key: Key) -> io::Result<Self> {
         stream.set_nodelay(true)?;
         let (reader, mut writer) = stream.into_split();
-        let mut reader = BufReader::with_capacity(crate::tuning::size("huaweishare", "streamRead"), reader);
+        let mut reader =
+            BufReader::with_capacity(crate::tuning::size("huaweishare", "streamRead"), reader);
         wire::write(&mut writer, &settings()).await?;
         let answer = timeout(Duration::from_secs(4), read(&mut reader))
             .await
@@ -226,9 +251,12 @@ impl Sender {
             }
         });
         Ok(Self {
-            out: BufWriter::with_capacity(crate::tuning::size("huaweishare", "streamWrite"), writer),
+            out: BufWriter::with_capacity(
+                crate::tuning::size("huaweishare", "streamWrite"),
+                writer,
+            ),
             controls,
-            key,
+            cipher: DfileCipher::new(&key),
         })
     }
 
@@ -260,7 +288,7 @@ impl Sender {
         let payload = if empty {
             Vec::new()
         } else {
-            frame.open(&self.key)?
+            frame.open(&self.cipher)?
         };
         Ok((frame.kind, payload))
     }
@@ -271,11 +299,14 @@ impl Sender {
         mut progress: impl FnMut(u64),
     ) -> io::Result<()> {
         for payload in headers(files) {
-            let packet = Frame::new(HEADERS, 1, payload).seal(&self.key);
+            let packet = Frame::new(HEADERS, 1, payload).seal(&self.cipher);
             self.write(&packet).await?;
         }
         self.flush().await?;
         let (mut sent, mut done, mut bytes) = (HashSet::new(), HashSet::new(), 0);
+        let mut last_progress = Instant::now() - PROGRESS_INTERVAL;
+        let mut plain_buf = Vec::with_capacity(8 + CHUNK);
+        let mut frame_buf = Vec::with_capacity(8 + 6 + 8 + CHUNK + 28);
         while done.len() < files.len() {
             let (kind, payload) = self.control().await?;
             if payload.is_empty() && kind == REQUEST {
@@ -289,25 +320,40 @@ impl Sender {
                     done.insert(id);
                 } else if sent.insert(id) {
                     let file = &files[usize::from(id) - 1];
-                    self.file(id, file, &mut bytes, &mut progress).await?;
+                    self.file(
+                        id,
+                        file,
+                        &mut bytes,
+                        &mut last_progress,
+                        &mut plain_buf,
+                        &mut frame_buf,
+                        &mut progress,
+                    )
+                    .await?;
                 }
             }
         }
-        let packet = Frame::new(DONE_ACK, 1, Vec::new()).seal(&self.key);
+        let packet = Frame::new(DONE_ACK, 1, Vec::new()).seal(&self.cipher);
         self.write(&packet).await?;
         self.flush().await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn file(
         &mut self,
         id: u16,
         file: &Outgoing,
         bytes: &mut u64,
+        last_progress: &mut Instant,
+        plain_buf: &mut Vec<u8>,
+        frame_buf: &mut Vec<u8>,
         progress: &mut impl FnMut(u64),
     ) -> io::Result<()> {
-        let mut source =
-            BufReader::with_capacity(crate::tuning::size("huaweishare", "fileRead"), tokio::fs::File::open(&file.path).await?);
-        let mut body = vec![0; CHUNK];
+        let mut source = BufReader::with_capacity(
+            crate::tuning::size("huaweishare", "fileRead"),
+            tokio::fs::File::open(&file.path).await?,
+        );
+        let mut body = [0u8; CHUNK];
         let mut left = file.size;
         for sequence in 0u32.. {
             if left == 0 {
@@ -317,10 +363,24 @@ impl Sender {
             source.read_exact(&mut body[..size]).await?;
             left -= size as u64;
             let flags = chunk_flags(sequence == 0, left == 0);
-            let packet = seal_chunk(&self.key, id, sequence, 1, flags, &body[..size]);
-            self.write(&packet).await?;
+            seal_chunk_into(
+                &self.cipher,
+                ChunkMeta {
+                    file: id,
+                    sequence,
+                    transaction: 1,
+                    flags,
+                },
+                &body[..size],
+                plain_buf,
+                frame_buf,
+            );
+            self.write(frame_buf).await?;
             *bytes += size as u64;
-            progress(*bytes);
+            if last_progress.elapsed() >= PROGRESS_INTERVAL || left == 0 {
+                progress(*bytes);
+                *last_progress = Instant::now();
+            }
         }
         if source.read(&mut [0]).await? != 0 {
             return Err(bad("a file grew while it was being sent"));
@@ -357,7 +417,8 @@ struct Incoming {
 
 /// The receiving end, fed with one frame at a time.
 pub struct Receiver {
-    key: Key,
+    cipher: DfileCipher,
+    scratch: Vec<u8>,
     count: usize,
     total: u64,
     agreed: bool,
@@ -372,7 +433,8 @@ pub struct Receiver {
 impl Receiver {
     pub fn new(key: Key, count: usize, total: u64) -> Self {
         Self {
-            key,
+            cipher: DfileCipher::new(&key),
+            scratch: Vec::with_capacity(8 + CHUNK),
             count,
             total,
             agreed: false,
@@ -408,12 +470,14 @@ impl Receiver {
                     return Err(bad("DFile transaction mismatch"));
                 }
                 self.transaction = Some(frame.transaction);
-                let part = self.headers(&frame.open(&self.key)?, folder)?;
-                out.extend(Frame::new(REQUEST, frame.transaction, pack_ids(&part)).seal(&self.key));
+                let part = self.headers(&frame.open(&self.cipher)?, folder)?;
+                out.extend(
+                    Frame::new(REQUEST, frame.transaction, pack_ids(&part)).seal(&self.cipher),
+                );
             }
             DATA if ours && self.stored.is_none() => self.data(frame)?,
             DONE_ACK if ours && frame.flags == 0 && self.stored.is_some() => {
-                if !frame.open(&self.key)?.is_empty() {
+                if !frame.open(&self.cipher)?.is_empty() {
                     return Err(bad("invalid DFile completion"));
                 }
                 return Ok(self.stored.take());
@@ -428,7 +492,7 @@ impl Receiver {
             let files = files.into_iter().map(|f| f.1.file).collect();
             self.stored = Some(Staged::publish(files, folder)?);
             for part in list.chunks(7000) {
-                out.extend(Frame::new(DONE, frame.transaction, pack_ids(part)).seal(&self.key));
+                out.extend(Frame::new(DONE, frame.transaction, pack_ids(part)).seal(&self.cipher));
             }
         }
         Ok(None)
@@ -488,7 +552,7 @@ impl Receiver {
             .get_mut(&id)
             .filter(|f| f.have < f.size)
             .ok_or_else(unknown)?;
-        let chunk = open_chunk(&self.key, frame, file.sequence)?;
+        let chunk = open_chunk_into(&self.cipher, frame, file.sequence, &mut self.scratch)?;
         let size = chunk.len() as u64;
         let last = file.have + size == file.size;
         if size == 0
@@ -497,7 +561,7 @@ impl Receiver {
         {
             return Err(bad("unexpected DFile data size"));
         }
-        file.file.write(&chunk, last)?;
+        file.file.write(chunk, last)?;
         file.have += size;
         file.sequence = file.sequence.wrapping_add(1);
         self.received += size;
@@ -514,21 +578,37 @@ mod tests {
 
     #[test]
     fn controls_and_chunks_are_bound_to_their_headers() {
+        let cipher = DfileCipher::new(&KEY);
         let frame = Frame::new(REQUEST, 1, vec![0, 1]);
-        let packed = frame.clone().seal(&KEY);
+        let packed = frame.clone().seal(&cipher);
         let mut seen = Frame {
             payload: packed[8..].to_vec(),
             ..frame
         };
-        assert_eq!(seen.open(&KEY).unwrap(), [0, 1]);
+        assert_eq!(seen.open(&cipher).unwrap(), [0, 1]);
         seen.transaction = 2;
-        assert!(seen.open(&KEY).is_err());
-        let packed = seal_chunk(&KEY, 3, 16384, 1, 1, b"data");
+        assert!(seen.open(&cipher).is_err());
+        let (mut plain_buf, mut packed, mut scratch) = (Vec::new(), Vec::new(), Vec::new());
+        seal_chunk_into(
+            &cipher,
+            ChunkMeta {
+                file: 3,
+                sequence: 16384,
+                transaction: 1,
+                flags: 1,
+            },
+            b"data",
+            &mut plain_buf,
+            &mut packed,
+        );
         let mut frame = Frame::new(DATA, 1, packed[8..].to_vec());
-        assert_eq!(open_chunk(&KEY, &frame, 16384).unwrap(), b"data");
-        assert!(open_chunk(&KEY, &frame, 16385).is_err());
+        assert_eq!(
+            open_chunk_into(&cipher, &frame, 16384, &mut scratch).unwrap(),
+            b"data"
+        );
+        assert!(open_chunk_into(&cipher, &frame, 16385, &mut scratch).is_err());
         frame.payload[1] = 4;
-        assert!(open_chunk(&KEY, &frame, 16384).is_err());
+        assert!(open_chunk_into(&cipher, &frame, 16384, &mut scratch).is_err());
     }
 
     #[test]

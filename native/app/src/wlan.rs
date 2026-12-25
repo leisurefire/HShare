@@ -399,6 +399,7 @@ impl Core {
         }
     }
     pub(super) fn hash_file(&self, id: &str, path: &Path, size: u64) {
+        use std::io::Read;
         let Ok(mut file) = fs::File::open(path) else {
             return;
         };
@@ -406,9 +407,19 @@ impl Core {
             return;
         };
         let mut h = Sha256::new();
-        if std::io::copy(&mut file, &mut h).ok() != Some(size)
-            || file.metadata().and_then(|m| m.modified()).ok() != Some(modified)
-        {
+        let mut buf = vec![0u8; 256 << 10];
+        let mut total = 0u64;
+        loop {
+            match file.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    h.update(&buf[..n]);
+                    total += n as u64;
+                }
+                Err(_) => return,
+            }
+        }
+        if total != size || file.metadata().and_then(|m| m.modified()).ok() != Some(modified) {
             return;
         }
         let hash = hex::encode(h.finalize());

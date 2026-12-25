@@ -16,7 +16,7 @@ use std::{
     io,
     net::{IpAddr, Ipv4Addr},
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     io::BufReader,
@@ -169,6 +169,8 @@ impl Transfer<'_> {
         inputs: &mut Inputs,
         mut progress: impl FnMut(u64, u64),
     ) -> io::Result<Option<Vec<PathBuf>>> {
+        let mut last_progress = Instant::now() - Duration::from_millis(50);
+        let mut out = Vec::with_capacity(256);
         loop {
             let input = timeout(SILENCE, inputs.recv()).await;
             let silent = |_| io::Error::new(io::ErrorKind::TimedOut, "the phone went silent");
@@ -208,11 +210,17 @@ impl Transfer<'_> {
                 Input::FileOpen(writer) => self.file = Some(writer),
                 Input::File(frame) => {
                     let receiver = self.receiver.as_mut().ok_or_else(|| bad("no file key"))?;
-                    let (mut out, before) = (Vec::new(), receiver.received);
+                    out.clear();
+                    let before = receiver.received;
                     let folder = self.job.folder;
                     let stored = receiver.handle(&frame, self.preview_done, folder, &mut out)?;
-                    if receiver.received != before {
+                    if receiver.received != before
+                        && (last_progress.elapsed() >= Duration::from_millis(50)
+                            || receiver.received >= self.offer.total
+                            || stored.is_some())
+                    {
                         progress(receiver.received, self.offer.total);
+                        last_progress = Instant::now();
                     }
                     if let Some(writer) = self.file.as_mut().filter(|_| !out.is_empty()) {
                         write(writer, &out).await?;
@@ -388,7 +396,8 @@ async fn read_file_channel(
     tx: &mpsc::Sender<Input>,
 ) -> io::Result<()> {
     let (reader, writer) = connection(listener, phone).await?.into_split();
-    let mut reader = BufReader::with_capacity(crate::tuning::size("huaweishare", "controlRead"), reader);
+    let mut reader =
+        BufReader::with_capacity(crate::tuning::size("huaweishare", "controlRead"), reader);
     let mut sent = tx.send(Input::FileOpen(writer)).await;
     while sent.is_ok() {
         let frame = dfile::read(&mut reader).await?;
