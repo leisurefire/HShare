@@ -328,7 +328,7 @@ impl Discovery {
                     let host = host.clone();
                     thread::spawn(move || {
                         if let Err(e) = hshare_transfer::receive_legacy(cmd, &host) {
-                            (host.event)("error", json!(e))
+                            (host.event)("transfer_error", json!(e))
                         }
                     });
                 }

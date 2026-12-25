@@ -75,7 +75,7 @@ fn incoming(request: &Value) -> Value {
         })
         .collect::<Vec<_>>();
     json!({"id":request["id"],"peer":{"nickname":request["peer"]},
-        "meta":{"kind":request["kind"],"files":files,"totalSize":request["size"],"text":{"text":s(request,"text")}}})
+        "meta":{"kind":request["kind"],"summary":hshare::summary(request,false),"thumbnail":request["thumbnail"],"files":files,"totalSize":request["size"],"text":{"text":s(request,"text")}}})
 }
 
 fn events(socket: &mut TcpStream, core: &Core) -> io::Result<()> {

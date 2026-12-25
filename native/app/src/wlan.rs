@@ -1,7 +1,6 @@
 use super::*;
 use hshare_lan::engine;
-use sha2::{Digest, Sha256};
-use std::{fs, path::Path, thread, time::Instant};
+use std::{path::Path, thread, time::Instant};
 use tokio::sync::mpsc as commands;
 
 type Reply = Arc<Mutex<Option<mpsc::Sender<Result<()>>>>>;
@@ -263,7 +262,17 @@ impl Core {
                 }
             }
             "asked" if id.starts_with("hr:") => {
-                let count = e["files"].as_array().map_or(0, Vec::len);
+                let count = e["count"].as_u64().unwrap_or_default();
+                let mut media = hshare_transfer::Media::default();
+                if let Some(types) = e["extensions"].as_object() {
+                    for (ext, n) in types {
+                        media.add(
+                            &format!("item{ext}"),
+                            "",
+                            n.as_u64().unwrap_or_default() as u32,
+                        );
+                    }
+                }
                 let label = self.tr(
                     &format!("{count} 个文件（确认后显示文件名）"),
                     &format!("Files: {count} (names shown after acceptance)"),
@@ -272,7 +281,7 @@ impl Core {
                 let core = self.clone();
                 let tx = tx.clone();
                 thread::spawn(move || {
-                    let yes=core.ask(json!({"id":id,"peer":e["sender"],"kind":"file","files":[label],"size":e["total"]}));
+                    let yes=core.ask(json!({"id":id,"peer":e["sender"],"kind":"file","files":[],"count":count,"media":media.counts(),"size":e["total"]}));
                     if let Some(tx) = tx.upgrade() {
                         if core
                             .tasks()
@@ -294,7 +303,9 @@ impl Core {
                 if self.tasks().iter().any(|t| t["id"] == id) {
                     self.event("task", json!({"id":id,"state":"error","error":reason}));
                 } else {
-                    self.event("error", json!(reason));
+                    if s(&e, "reason") != "cancelled" {
+                        self.event("transfer_error", json!(reason));
+                    }
                 }
             }
             "stored" => {
@@ -302,8 +313,7 @@ impl Core {
                     return;
                 };
                 let names = e["names"].as_array().cloned().unwrap_or_default();
-                if names.is_empty() || (task["expected"] != 999 && task["expected"] != names.len())
-                {
+                if names.is_empty() || task["expected"] != names.len() {
                     self.event(
                         "task",
                         json!({"id":id,"state":"error","error":"Unexpected receive result"}),
@@ -314,16 +324,6 @@ impl Core {
                     "task",
                     json!({"id":id,"files":names,"state":"done","done":task["bytes"]}),
                 );
-                if names.len() == 1 {
-                    let file = Path::new(names[0].as_str().unwrap_or_default());
-                    if file.components().count() == 1 && file.file_name().is_some() {
-                        let path = Path::new(s(&self.config(), "folder")).join(file);
-                        let core = self.clone();
-                        thread::spawn(move || {
-                            core.hash_file(&id, &path, task["bytes"].as_u64().unwrap_or(0))
-                        });
-                    }
-                }
             }
             "send" => {
                 let r = match s(&e, "state") {
@@ -398,47 +398,6 @@ impl Core {
             }
         }
     }
-    pub(super) fn hash_file(&self, id: &str, path: &Path, size: u64) {
-        use std::io::Read;
-        let Ok(mut file) = fs::File::open(path) else {
-            return;
-        };
-        let Ok(modified) = file.metadata().and_then(|m| m.modified()) else {
-            return;
-        };
-        let mut h = Sha256::new();
-        let mut buf = vec![0u8; 256 << 10];
-        let mut total = 0u64;
-        loop {
-            match file.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    h.update(&buf[..n]);
-                    total += n as u64;
-                }
-                Err(_) => return,
-            }
-        }
-        if total != size || file.metadata().and_then(|m| m.modified()).ok() != Some(modified) {
-            return;
-        }
-        let hash = hex::encode(h.finalize());
-        let mut d = self.data.lock().unwrap();
-        let Some(i) = d.tasks.iter().position(|t| t["id"] == id) else {
-            return;
-        };
-        d.tasks[i]["sha256"] = json!(hash);
-        let dir = d.tasks[i]["direction"].clone();
-        let mut found = false;
-        for t in &mut d.tasks {
-            if t["direction"] != dir && t["state"] == "done" && t["sha256"] == hash {
-                found = true;
-                t["contentMatch"] = json!(true)
-            }
-        }
-        d.tasks[i]["contentMatch"] = json!(found);
-        self.mark()
-    }
 }
 
 #[cfg(test)]
@@ -477,7 +436,7 @@ mod tests {
         assert!(c.tasks().is_empty());
         c.event("task", json!({"id":"hr:1","state":"running"}));
         c.network_closed();
-        assert_eq!(c.tasks()[0]["state"], "error");
+        assert!(c.tasks().is_empty());
         c.set("wlan", json!(false));
         assert!(c.peers().is_empty());
     }

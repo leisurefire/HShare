@@ -8,7 +8,8 @@ use hshare_common::{File, Host};
 use hshare_session::Session;
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
+    hash::{Hash, Hasher},
     net::{SocketAddr, TcpStream},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -29,14 +30,64 @@ fn port(v: &Value, k: &str) -> u16 {
 fn now() -> String {
     chrono::Local::now().to_rfc3339()
 }
+pub fn summary(req: &Value, en: bool) -> String {
+    let n = req["count"]
+        .as_u64()
+        .unwrap_or_else(|| req["files"].as_array().map_or(0, Vec::len) as u64);
+    let noun = |n, zh: &str, one: &str, many: &str| {
+        if en {
+            format!("{n} {}", if n == 1 { one } else { many })
+        } else {
+            format!("{n} {zh}")
+        }
+    };
+    if req["kind"] == "text" {
+        return if en { "text" } else { "文字" }.into();
+    }
+    if n == 0 {
+        return if en { "files" } else { "文件" }.into();
+    }
+    let m = &req["media"];
+    let [images, videos, audio] =
+        ["images", "videos", "audio"].map(|key| m[key].as_u64().unwrap_or_default());
+    if images
+        .checked_add(videos)
+        .and_then(|v| v.checked_add(audio))
+        != Some(n)
+    {
+        return noun(n, "个文件", "file", "files");
+    }
+    let mut parts = Vec::new();
+    if images > 0 {
+        parts.push(noun(images, "张图片", "picture", "pictures"));
+    }
+    if videos > 0 {
+        parts.push(noun(videos, "个视频", "video", "videos"));
+    }
+    if audio > 0 {
+        parts.push(noun(audio, "个音频", "audio file", "audio files"));
+    }
+    parts.join(if en { ", " } else { "、" })
+}
+
 fn upload_id() -> String {
     format!("s{}", uuid::Uuid::new_v4().simple())
 }
+// Discard the task itself immediately. A bounded set of opaque tokens keeps
+// duplicate terminal events and late progress from recreating an old offer.
+fn task_token(id: &str) -> u64 {
+    let mut hasher = std::hash::DefaultHasher::new();
+    id.hash(&mut hasher);
+    hasher.finish()
+}
+
 #[derive(Default)]
 struct Data {
     cfg: Value,
     peers: peers::Peers,
     tasks: Vec<Value>,
+    closed: VecDeque<u64>,
+    failure_tx: Option<mpsc::SyncSender<String>>,
     pending: Vec<Value>,
     answers: HashMap<String, mpsc::Sender<bool>>,
     status: Value,
@@ -152,6 +203,11 @@ impl Core {
         self.subscribers.lock().unwrap().push(tx);
         rx
     }
+    pub fn listen_for_failures(&self) -> mpsc::Receiver<String> {
+        let (tx, rx) = mpsc::sync_channel(16);
+        self.data.lock().unwrap().failure_tx = Some(tx);
+        rx
+    }
     pub fn mark(&self) {
         self.dirty.store(true, Ordering::Release)
     }
@@ -263,6 +319,7 @@ impl Core {
         {
             let mut data = self.data.lock().unwrap();
             let en = data.cfg["english"] == true;
+            let mut failure = None;
             match kind {
                 "peer" => {
                     if data.cfg["wlan"] == true {
@@ -277,49 +334,55 @@ impl Core {
                     if id.is_empty() {
                         return;
                     }
-                    let pos=data.tasks.iter().position(|t|t["id"]==id).unwrap_or_else(||{
-                        if data.tasks.len()>=100{
-                            if let Some(pos)=data.tasks.iter().position(|t|matches!(s(t,"state"),"done"|"error"|"canceled"|"rejected")){data.tasks.remove(pos);}
-                        }
-                        data.tasks.push(json!({"id":id,"direction":"recv","files":[],"kind":"file","state":"pending","peerName":"","started":now(),"done":0,"bytes":0}));
-                        data.tasks.len()-1
-                    });
-                    let task = &mut data.tasks[pos];
-                    // A late datagram or cancellation cannot reopen a closed offer.
-                    if matches!(s(task, "state"), "done" | "rejected" | "canceled" | "error") {
+                    let token = task_token(id);
+                    if data.closed.contains(&token) {
                         return;
                     }
-                    for (k, value) in v.as_object().unwrap() {
-                        task[k] = value.clone()
-                    }
-                    match s(&v, "state") {
-                        "done" => {
-                            event = "done";
-                            data.status["Stage"] = json!(if en {
-                                "Transfer complete"
-                            } else {
-                                "传输完成"
-                            })
+                    let pos = data.tasks.iter().position(|t| t["id"] == id);
+                    event = match s(&v, "state") {
+                        "done" => "done",
+                        "rejected" | "canceled" => "reject",
+                        "error" => "error",
+                        "accepted" => "accept",
+                        _ => "progress",
+                    };
+                    if matches!(event, "done" | "reject" | "error") {
+                        let outgoing = pos.is_some_and(|i| data.tasks[i]["direction"] == "send");
+                        if let Some(i) = pos {
+                            data.tasks.remove(i);
                         }
-                        "rejected" | "canceled" => {
-                            event = "reject";
-                            data.status["Stage"] = json!(if en {
-                                "Transfer declined or cancelled"
-                            } else {
-                                "传输已拒绝或取消"
-                            })
-                        }
-                        "error" => {
-                            event = "error";
-                            data.status["Issue"] = v["error"].clone()
-                        }
-                        "accepted" => event = "accept",
-                        _ => event = "progress",
-                    }
-                    if matches!(event, "reject" | "done" | "error") {
                         data.answers.remove(id);
-                        data.pending.retain(|p| p["id"] != id)
+                        data.pending.retain(|p| p["id"] != id);
+                        if data.closed.len() == 256 {
+                            data.closed.pop_front();
+                        }
+                        data.closed.push_back(token);
+                        data.status["Stage"] = json!("");
+                        if event == "error" && !outgoing {
+                            failure = Some(s(&v, "error"));
+                        }
+                    } else {
+                        let i = match pos {
+                            Some(i) => i,
+                            None if v["direction"].is_null() && v["state"].is_null() => return,
+                            None => {
+                                data.tasks.push(json!({"id":id,"direction":"recv","files":[],"kind":"file","state":"pending","peerName":"","started":now(),"done":0,"bytes":0}));
+                                data.tasks.len() - 1
+                            }
+                        };
+                        for (k, value) in v.as_object().unwrap() {
+                            data.tasks[i][k] = value.clone()
+                        }
                     }
+                }
+                "transfer_error" => {
+                    let reason = v.as_str().unwrap_or_default();
+                    if reason.contains("rejected by user") {
+                        return;
+                    }
+                    data.status["Stage"] = json!("");
+                    failure = Some(reason);
+                    event = "error";
                 }
                 "stage" => data.status["Stage"] = v.clone(),
                 "text" => {
@@ -329,6 +392,18 @@ impl Core {
                 }
                 "error" => data.status["Issue"] = v.clone(),
                 _ => {}
+            }
+            if let (Some(tx), Some(reason)) = (&data.failure_tx, failure) {
+                let msg = if reason.is_empty() {
+                    if en {
+                        "Transfer interrupted"
+                    } else {
+                        "传输中断"
+                    }
+                } else {
+                    reason
+                };
+                let _ = tx.try_send(msg.chars().take(450).collect());
             }
         }
         self.publish(event, &v);
@@ -344,10 +419,7 @@ impl Core {
             if self.stopped.load(Ordering::Acquire)
                 || id.is_empty()
                 || d.answers.contains_key(&id)
-                || d.tasks.iter().any(|t| {
-                    t["id"] == id
-                        && matches!(s(t, "state"), "canceled" | "done" | "rejected" | "error")
-                })
+                || d.closed.contains(&task_token(&id))
             {
                 return false;
             }
@@ -399,25 +471,7 @@ impl Core {
             return Err(self.tr("请先切回 WLAN 直连", "Switch to Wi-Fi Direct first."));
         }
         let radio = self.radio()?;
-        radio.refresh()?;
-        radio.switch(choice, conflict)?;
-        let info = radio.info();
-        if matches!(
-            choice,
-            "intel-ioctl" | "realtek-ioctl" | "qualcomm-hci" | "mediatek-ioctl" | "realtek-dll"
-        ) && info["backend_used"] != choice
-        {
-            return Err(self.tr(
-                "增强启动失败，已切换到系统广播，原偏好未修改",
-                "Enhanced mode failed. Using Windows advertising without changing your preference.",
-            ));
-        }
-        if choice == "winrt-compact" && info["adv_mode"] != "compact" {
-            return Err(self.tr(
-                "精简广播启动失败，原偏好未修改",
-                "Compact mode failed. Preference unchanged.",
-            ));
-        }
+        radio.apply(choice, conflict)?;
         self.set("choice", json!(choice));
         Ok(())
     }
@@ -498,6 +552,16 @@ impl Core {
         items: &[files::Selection],
         text: Option<&str>,
     ) -> Result<String> {
+        self.send_report(target, items, text)
+            .map(|v| s(&v, "id").to_owned())
+    }
+    /// Return the receipt directly to the caller, without keeping it in task state.
+    pub fn send_report(
+        self: &Arc<Self>,
+        target: &str,
+        items: &[files::Selection],
+        text: Option<&str>,
+    ) -> Result<Value> {
         let _guard = self
             .mode
             .try_lock()
@@ -547,16 +611,9 @@ impl Core {
                 return Err(reason);
             }
             self.event("task", json!({"id":id,"done":total,"state":"done"}));
-            if wlan && files.len() == 1 {
-                if items[0].directory {
-                    // The temporary ZIP is deleted when Prepared is dropped.
-                    self.hash_file(&id, &files[0].path, total)
-                } else {
-                    let (core, id, path) = (self.clone(), id.clone(), files[0].path.clone());
-                    std::thread::spawn(move || core.hash_file(&id, &path, total));
-                }
-            }
-            Ok(id)
+            Ok(
+                json!({"id":id,"files":files.iter().map(|f|&f.name).collect::<Vec<_>>(),"peerName":d["nickname"],"done":total}),
+            )
         })();
         self.working.store(false, Ordering::Release);
         self.mark();
@@ -635,6 +692,29 @@ mod tests {
         )
     }
     #[test]
+    fn terminal_tasks_are_discarded_and_failure_is_delivered_once() {
+        let c = Core::new(json!({}));
+        let errors = c.listen_for_failures();
+        for state in ["done", "error", "rejected", "canceled"] {
+            c.event(
+                "task",
+                json!({"id":state,"direction":"recv","state":"pending","files":["private.jpg"]}),
+            );
+            assert_eq!(c.tasks().len(), 1);
+            for _ in 0..2 {
+                c.event(
+                    "task",
+                    json!({"id":state,"state":state,"error":"disk full"}),
+                );
+            }
+            c.event("task", json!({"id":state,"state":"running","done":42}));
+            assert!(c.tasks().is_empty());
+            assert_eq!(c.status()["Issue"], "");
+            assert_eq!(c.status()["Stage"], "");
+        }
+        assert_eq!(errors.try_iter().collect::<Vec<_>>(), ["disk full"]);
+    }
+    #[test]
     fn request_is_single_use_and_withdrawal_wins() {
         let dir = tempfile::tempdir().unwrap();
         let c = node("PC", dir.path());
@@ -652,7 +732,7 @@ mod tests {
         assert!(c.pending().is_empty());
         assert!(c.decide("first", true).is_err());
         c.event("task", json!({"id":"first","state":"running","done":3}));
-        assert_eq!(c.tasks()[0]["state"], "canceled");
+        assert!(c.tasks().is_empty());
         c.allow(true);
         assert!(!c.ask(json!({"id":"first"})));
         assert!(c.ask(json!({"id":"second"})));
@@ -695,6 +775,6 @@ mod tests {
         worker.join().unwrap();
         assert_eq!(b.status()["Message"], "互传测试");
         assert!(b.pending().is_empty());
-        assert_eq!(b.tasks()[0]["state"], "done");
+        assert!(b.tasks().is_empty());
     }
 }

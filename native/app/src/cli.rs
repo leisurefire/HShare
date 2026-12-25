@@ -512,10 +512,10 @@ fn run(core: &Arc<Core>, args: Args, events: Receiver<Value>) -> CliResult<()> {
         return Ok(());
     }
     let items = files::select(&args.paths).map_err(|e| e.to_string())?;
-    let id = core.send(&args.target, &items, args.message.as_deref())?;
+    let t = core.send_report(&args.target, &items, args.message.as_deref())?;
     if args.command == "sendtext" {
         println!("text sent");
-    } else if let Some(t) = core.tasks().into_iter().find(|t| t["id"] == id) {
+    } else {
         let names = t["files"]
             .as_array()
             .into_iter()
