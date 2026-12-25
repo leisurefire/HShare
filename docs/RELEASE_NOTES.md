@@ -1,5 +1,11 @@
 # HShare release notes
 
+## HShare desktop 0.2.5 (migration build)
+
+- Use matching Bluetooth drivers on desktop. Retire Windows standard, compatibility and compact choices after phone tests failed in both directions. Existing driver choices are kept. Legacy Windows selections map to Automatic.
+- Support variable-length HONOR share_discover records for third-party PCs. Use an application-derived ID instead of hardware identifiers. This covers discovery only.
+- Describe a preview acknowledgement followed by rejection without attributing it to a user action.
+
 ## HShare desktop 0.2.4 (migration build)
 
 - Retry a transient Windows GATT abort with a fresh provider before dropping optional service data or restoring Intel advertising. This includes compact mode.

@@ -1,6 +1,6 @@
-# HShare 0.2.4 桌面版
+# HShare 0.2.5 桌面版
 
-Windows x64 便携版解压后运行 HShare.exe，使用系统 WebView2。双击 HShare-0.2.4-windows-amd64-setup.exe 安装到当前用户。默认目录为 %LOCALAPPDATA%\Programs\HShare，首次安装可浏览选择空目录。升级沿用已登记的目录。若要更换位置，请先从 Windows 设置卸载旧版。切换版本前从托盘退出旧版。关闭主窗口会保留后台接收。
+Windows x64 便携版解压后运行 HShare.exe，使用系统 WebView2。双击 HShare-0.2.5-windows-amd64-setup.exe 安装到当前用户。默认目录为 %LOCALAPPDATA%\Programs\HShare，首次安装可浏览选择空目录。升级沿用已登记的目录。若要更换位置，请先从 Windows 设置卸载旧版。切换版本前从托盘退出旧版。关闭主窗口会保留后台接收。
 
 | 分享方式 | 适合的场景 | 连接方式 |
 | --- | --- | --- |
@@ -55,31 +55,22 @@ Windows 端使用设备名称，不附加系统名。为保持手机可发现性
 
 | 选择 | 行为 |
 |---|---|
-| 自动选择（含增强） | 用户主动启用后，在启动或重新应用时尝试匹配的增强接口。存在已知服务冲突、硬件不匹配或启动失败时改用 Windows 兼容方案。 |
-| Windows 兼容（实验） | 全新安装默认使用。优先携带完整设备名及附加信息，开机恢复失败时会尝试标准广播。手动应用只在所选广播和接收服务均成功启动时保存偏好。 |
-| 精简广播（实验） | 查找时使用简称。公开模式发送前临时切到 Windows 兼容广播，准备失败才尝试标准广播。发送结束后尝试恢复原模式。手机拒绝后不会自动重发。 |
-| Windows 标准 | 基础广播，供对照。 |
+| 自动选择（含增强） | 默认按适配器匹配增强接口。未检测到可用接口时，选择「同 WLAN」分享文件。 |
 | Intel 增强 | 检查荣耀或华为专用多广播接口和 API 版本。仅有 Intel 蓝牙型号无法确认可用。 |
 | Realtek 驱动增强 | 尝试使用 BtFilter 多广播接口，无需额外 DLL。 |
 | Realtek 组件增强 | 默认蓝牙匹配 Realtek 且找到 RealtekBTHuawei.dll 时才显示。自动选择优先尝试驱动。 |
 | Qualcomm 增强 | 尝试通过 HCI 发送厂商广播指令，检测到适配器后仍需验证驱动是否接受指令。 |
 | MediaTek 增强 | 尝试通过厂商驱动使用扩展广播。 |
 
-安装包不附带厂商驱动或专有 DLL。可选组件仅使用可信来源，搜索位置包括 HSHARE_DRIVERS_DIR、程序目录下的 drivers、%LOCALAPPDATA%\HShare\drivers 及厂商安装目录。Intel Wi-Fi PIE（MurocApi.dll）仅用于尝试优化直连信道，与 Intel 蓝牙增强相互独立。系统广播和同 WLAN 分享均不要求安装电脑管家。
+安装包不附带厂商驱动或专有 DLL。可选组件仅使用可信来源，搜索位置包括 HSHARE_DRIVERS_DIR、程序目录下的 drivers、%LOCALAPPDATA%\HShare\drivers 及厂商安装目录。Intel Wi-Fi PIE（MurocApi.dll）仅用于尝试优化直连信道，与 Intel 蓝牙增强相互独立。同 WLAN 分享无需安装电脑管家。
 
-升级保留原偏好。保存某个厂商的增强模式后，更换蓝牙不会自动授权另一厂商的增强接口。「重新检测」刷新硬件信息，点击「应用」或「重新启用」才会重新选择广播方式。
+升级保留已选的厂商接口。旧版的 Windows 标准、Windows 兼容和精简广播在手机实测中无法完成收发，桌面端已移除这些选项，原有偏好按自动选择处理。手动指定厂商后，更换蓝牙不会自动选择另一厂商。「重新检测」刷新硬件信息，点「应用」或「重新启用」才会重新选择广播方式。
 
-## 如何验证通用方案
+## 验证方法
 
-在同一台电脑上先选 Windows 兼容，再选精简广播。每次重新打开手机分享面板，分别记录是否列出电脑、点击后电脑是否收到请求、确认后文件是否传完。若列表中有与当前设备匹配的增强模式，再选择该模式对照。测试结束后重新选回日常使用的模式。
+诊断信息中的「已启用」表示驱动已启动。还需在手机端验证是否出现确认提示，以及双向传输能否完成。协议中的 previewOK 只能说明对端回执了预览，不能证明系统已经弹窗。
 
-选择一种广播方式，然后点「应用」或底部的「应用广播方式」。从 Intel 增强切换到 Windows 广播时，应用先释放驱动通道并等待约 2.5 秒。如果接收服务仍中止或被占用，应用会释放失败的服务，等 3 秒再尝试一次。请以「正在使用」显示的实际状态为准。
-
-切换失败时，应用会尝试恢复原有模式。若要跳过 Intel 初始化，可点「下次启动使用」保存目标 Windows 模式，从托盘退出 HShare 后重新打开。此选择只影响下次启动，当前广播保持原状。再次成功应用广播方式会替换该选择。
-
-「诊断信息」列出默认蓝牙设备、驱动、实际广播模式及回退原因。Started 表示系统接受了广播。是否在手机上显示需单独确认。检测到接口或组件只表示可以尝试启动。Realtek、Qualcomm 和 MediaTek 新增路径仍需对应硬件验证。未匹配到增强接口时使用 Windows 广播。
-
-## 技术边界
+三方电脑在没有活动驱动广播时，可通过 share_discover 发布和识别可变长度的制造商、设备摘要和名称。这只覆盖荣耀的局域网发现报文。没有可用传输地址的设备不会仅凭该报文成为发送目标。三方电脑的反向连接和完整局域网会话尚未验证。桌面「同 WLAN」使用独立的华为分享实现。
 
 内置插件共用 WinRT 扫描和 GATT 服务，按默认蓝牙设备和驱动接口选择广播方案。插件编入应用，无需额外安装。Windows 的 [GATT 广播参数](https://learn.microsoft.com/en-us/uwp/api/windows.devices.bluetooth.genericattributeprofile.gattserviceprovideradvertisingparameters) 可发布可连接服务，服务数据受可用空间限制。[应用无法直接指定扫描响应](https://learn.microsoft.com/en-us/answers/questions/953600/how-to-add-custom-data-to-scan-response-in-uwp-app)。[Windows 厂商 HCI 接口](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/bthioctl/ni-bthioctl-ioctl_bth_hci_vendor_command) 面向特定厂商命令，要求加载驱动权限。此版本未安装内核驱动。
 

@@ -27,13 +27,13 @@ HShare 让 Windows 电脑与附近的荣耀分享、华为分享设备互传文�
 
 ## 手机找不到电脑时
 
-- **WLAN 直连**默认使用 Windows 兼容广播。可尝试「自动选择（含增强）」，由 HShare 匹配 Intel、Realtek、Qualcomm 或 MediaTek。Realtek 驱动和外置 DLL 可以分别选择。诊断信息区分已检测与已启用，手机能否发现电脑仍需在分享面板确认。
+- **WLAN 直连**默认匹配 Intel、Realtek、Qualcomm 或 MediaTek 增强接口。没有可用接口时可选「同 WLAN」分享文件。Realtek 驱动和外置 DLL 可以分别选择。诊断信息区分已检测与已启用，手机能否发现电脑仍需在分享面板确认。
 - **同 WLAN**请检查网卡选择、访客网络隔离、专用网络防火墙权限，以及 UDP 5684 是否被其他实例占用。
 - HShare 无需安装厂商电脑管家。若其他分享服务占用蓝牙，应用会提示已知冲突，不会自动停用服务。安装包不含厂商专有驱动或 DLL。
 
 ## 在 Windows 上构建
 
-`0.2.4` 使用 Rust 工作区和 Tauri 2，保留 Svelte 界面。仓库里的旧版构建说明见 [v0.1.15](https://github.com/leisurefire/HShare/tree/v0.1.15)。
+`0.2.5` 使用 Rust 工作区和 Tauri 2，保留 Svelte 界面。仓库里的旧版构建说明见 [v0.1.15](https://github.com/leisurefire/HShare/tree/v0.1.15)。
 
 桌面版需要 Rust x64 MSVC 工具链、Visual Studio C++ 生成工具、Windows SDK、Node.js 24、pnpm 11.25.0 和 NSIS 3。已使用的工具版本见[构建说明](docs/HuaweiShare-NOTICE.txt)。
 
@@ -51,7 +51,7 @@ pnpm --dir desktop/frontend install --frozen-lockfile
 
 向 `main` 推送、提交到 `main` 的 PR 和手动运行都会触发 [GitHub Actions](https://github.com/leisurefire/HShare/actions/workflows/windows.yml) 测试并构建 Windows x64 版本。`windows-amd64` 构建产物保留 14 天。
 
-发布前同步更新 `native/app/Cargo.toml`、`desktop/frontend/package.json` 中的版本号、`native/Cargo.lock` 和[更新记录](docs/RELEASE_NOTES.md)，再为通过测试的提交推送对应标签，例如 `v0.2.4`。只有推送匹配的版本标签且全部检查通过后，才会自动发布安装包、便携版 ZIP、命令行 ZIP 和 `SHA256SUMS`。
+发布前同步更新 `native/app/Cargo.toml`、`desktop/frontend/package.json` 中的版本号、`native/Cargo.lock` 和[更新记录](docs/RELEASE_NOTES.md)，再为通过测试的提交推送对应标签，例如 `v0.2.5`。只有推送匹配的版本标签且全部检查通过后，才会自动发布安装包、便携版 ZIP、命令行 ZIP 和 `SHA256SUMS`。
 
 ### 命令行和本地网页
 
