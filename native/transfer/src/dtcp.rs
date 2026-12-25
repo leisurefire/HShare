@@ -8,6 +8,7 @@ use serde_json::json;
 use std::{
     io::{self, BufRead, BufReader, Read, Write},
     net::{Shutdown, SocketAddr, TcpStream},
+    path::Path,
     sync::{
         mpsc::{self, Receiver, TryRecvError},
         Arc,
@@ -20,6 +21,7 @@ const DFILE_PORT: u16 = 63127;
 struct Commands {
     stream: TcpStream,
     lines: Receiver<io::Result<String>>,
+    finish_pending: bool,
 }
 
 impl Drop for Commands {
@@ -54,13 +56,20 @@ impl Commands {
                     break;
                 }
             })?;
-        let mut cmd = Self { stream, lines };
+        let mut cmd = Self {
+            stream,
+            lines,
+            finish_pending: false,
+        };
         cmd.send("Huawei.DTCP.Version:700")?;
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             let line = cmd.read(deadline.saturating_duration_since(Instant::now()))?;
             if let Some(v) = line.strip_prefix("Huawei.DTCP.Version:") {
-                ensure!(v.parse::<u32>().is_ok(), "invalid DTCP version");
+                // HONOR appends optional colon-separated capabilities after
+                // the numeric version. Do not claim unsupported capabilities.
+                let version = v.split(':').next().unwrap_or_default();
+                ensure!(version.parse::<u32>().is_ok(), "invalid DTCP version");
                 break;
             }
             cmd.handle(&line)?;
@@ -81,16 +90,51 @@ impl Commands {
             .map_err(|e| anyhow!("DTCP command: {e}"))??)
     }
 
+    // Newer peers acknowledge terminal commands. Older peers can close
+    // immediately after the last datagram, so never require a trailing ACK.
+    fn terminal(&mut self, request: &str, expected: &str) {
+        if self.send(request).is_err() {
+            return;
+        }
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        while Instant::now() < deadline {
+            let Ok(line) = self.read(deadline.saturating_duration_since(Instant::now())) else {
+                break;
+            };
+            if command(&line) == expected {
+                if expected == "cancelOK" {
+                    let _ = self.send("cancelACK");
+                }
+                break;
+            }
+            if self.handle(&line).is_err() {
+                break;
+            }
+        }
+    }
+
     fn handle(&mut self, line: &str) -> Result<()> {
         match command(line) {
             "KeepAlive" => self.send("KeepAliveACK")?,
-            "cancel" => {
-                let _ = self.send("cancelACK");
+            "cancel" | "cancelOK" => {
+                let _ = self.send(if command(line) == "cancel" {
+                    "cancelOK"
+                } else {
+                    "cancelACK"
+                });
                 bail!("dtcp: transfer canceled by peer")
             }
-            "cancelACK" | "cancelOK" => bail!("dtcp: transfer canceled by peer"),
-            "reject" | "rejectOK" => bail!("dtcp: receiver rejected transfer"),
-            "notEnoughSpace" => bail!("dtcp: receiver has insufficient storage space"),
+            "cancelACK" => bail!("dtcp: transfer canceled by peer"),
+            "reject" => {
+                let _ = self.send("rejectOK");
+                bail!("dtcp: receiver rejected transfer")
+            }
+            "rejectOK" => bail!("dtcp: receiver rejected transfer"),
+            "finish" => self.finish_pending = true,
+            "notEnoughSpace" => {
+                let _ = self.send("spaceOK");
+                bail!("dtcp: receiver has insufficient storage space")
+            }
             "dftpCreateNativeSocketRequest"
             | "dftpCreateNativeServerSocket"
             | "dftpCreateNativeClientSocket" => {
@@ -99,6 +143,19 @@ impl Commands {
             // Negotiate, SendPreviewRest, DfilePercent and dftptransPcs do
             // not change state. HShare sends the full preview on first write.
             _ => (),
+        }
+        Ok(())
+    }
+
+    // The command reader already runs independently. Drain at most one channel
+    // capacity per UDP burst so control traffic cannot starve file data.
+    fn poll(&mut self) -> Result<()> {
+        for _ in 0..8 {
+            match self.lines.try_recv() {
+                Ok(line) => self.handle(&line?)?,
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => bail!("dtcp: command channel closed"),
+            }
         }
         Ok(())
     }
@@ -136,6 +193,21 @@ fn command(line: &str) -> &str {
     line.split(['#', ':']).next().unwrap_or("")
 }
 
+fn parse_dfile_port(line: &str) -> Option<u16> {
+    if let Some(fields) = line.strip_prefix("commonCmd#") {
+        return fields.split('#').find_map(|field| {
+            let digits = field.strip_prefix("dfilePort:")?;
+            digits.parse::<u16>().ok().filter(|p| *p != 0)
+        });
+    }
+    let rest = line
+        .strip_prefix("DfileStartServerOk")
+        .or_else(|| line.strip_prefix("dfilePort"))?;
+    let val = rest.strip_prefix('#').or_else(|| rest.strip_prefix(':'))?;
+    let port = val.trim().parse::<u16>().ok()?;
+    (port != 0).then_some(port)
+}
+
 fn stage(host: &Host, zh: &str, en: &str) {
     (host.event)(
         "stage",
@@ -156,13 +228,18 @@ fn sender(
     progress: impl FnMut(u64, u64),
 ) -> Result<()> {
     let local = cmd.local_addr()?.ip();
-    let remote = SocketAddr::new(
-        cmd.peer_addr()?.ip(),
-        if port == 0 { DFILE_PORT } else { port },
-    );
+    let peer_ip = cmd.peer_addr()?.ip();
+    let mut target_port = if port == 0 { DFILE_PORT } else { port };
     let mut cmd = Commands::start(cmd)?;
-    let session = cmd.read(Duration::from_secs(15))?;
-    ensure!(session.starts_with('-'), "DTCP missing session ID");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let session = loop {
+        let line = cmd.read(deadline.saturating_duration_since(Instant::now()))?;
+        if line.starts_with('-') {
+            break line;
+        }
+        cmd.handle(&line)?;
+        ensure!(Instant::now() < deadline, "DTCP missing session ID");
+    };
     let data = preview(&session)?;
     let mut preview_ok = false;
     loop {
@@ -173,11 +250,19 @@ fn sender(
                 notify("preview");
             }
             "reject" | "rejectOK" => {
+                if command(&line) == "reject" {
+                    let _ = cmd.send("rejectOK");
+                }
                 bail!("dtcp: receiver rejected transfer (previewOK={preview_ok})")
             }
             "confirm" => {
                 notify("accepted");
                 break;
+            }
+            "commonCmd" | "dfilePort" => {
+                if let Some(p) = parse_dfile_port(&line) {
+                    target_port = p;
+                }
             }
             _ => cmd.handle(&line)?,
         }
@@ -185,30 +270,44 @@ fn sender(
     cmd.send("dfileCreateSocketServerReq")?;
     loop {
         let line = cmd.read(Duration::from_secs(30))?;
+        if let Some(p) = parse_dfile_port(&line) {
+            target_port = p;
+        }
         if command(&line) == "DfileStartServerOk" {
             break;
         }
         cmd.handle(&line)?;
     }
+    let remote = SocketAddr::new(peer_ip, target_port);
     notify("sending");
-    if let Err(e) = dfile::send(local, remote, files, progress) {
-        let _ = cmd.send("cancel");
+    let mut peer_aborted = false;
+    let control = || {
+        let result = cmd.poll();
+        peer_aborted = result.is_err();
+        result
+    };
+    if let Err(e) = dfile::send(local, remote, files, control, progress) {
+        if !peer_aborted {
+            cmd.terminal("cancel", "cancelOK");
+        }
         return Err(e);
     }
     cmd.send("DfileFinishOk")?;
-    if data.is_some() {
-        for _ in 0..4 {
-            let Ok(line) = cmd.read(Duration::from_millis(1500)) else {
-                break;
-            };
-            if matches!(
-                line.as_str(),
-                "DfilePercent#100" | "finishOK" | "finish" | "DfileFinishOk"
-            ) {
-                break;
-            }
-            cmd.handle(&line)?;
+    // Some peers close after the UDP exchange. Others send finish before
+    // or after DfileFinishOk. A progress report is not a finish request.
+    let grace = if data.is_some() { 1500 } else { 100 };
+    let deadline = Instant::now() + Duration::from_millis(grace);
+    while !cmd.finish_pending && Instant::now() < deadline {
+        let Ok(line) = cmd.read(deadline.saturating_duration_since(Instant::now())) else {
+            break;
+        };
+        if matches!(command(&line), "finishOK" | "DfileFinishOk") {
+            break;
         }
+        cmd.handle(&line)?;
+    }
+    if cmd.finish_pending {
+        let _ = cmd.send("finishOK");
     }
     Ok(())
 }
@@ -284,7 +383,7 @@ fn receive(
     preview_rx: Option<Receiver<Preview>>,
     host: &Host,
     peer: &str,
-    mut socket: Option<Arc<dfile::Receiver>>,
+    socket: Option<Arc<dfile::Receiver>>,
 ) -> Result<()> {
     let ip = cmd.peer_addr()?.ip();
     let mut cmd = Commands::start(cmd)?;
@@ -296,7 +395,15 @@ fn receive(
     cmd.send(&session)?;
     let preview = match preview_rx {
         Some(rx) => {
-            let preview = rx.recv_timeout(Duration::from_secs(25))?;
+            let deadline = Instant::now() + Duration::from_secs(25);
+            let preview = loop {
+                match rx.recv_timeout(Duration::from_millis(50)) {
+                    Ok(preview) => break preview,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => bail!("DTCP preview disconnected"),
+                    Err(mpsc::RecvTimeoutError::Timeout) => cmd.poll()?,
+                }
+                ensure!(Instant::now() < deadline, "DTCP preview timeout");
+            };
             ensure!(preview.session == session, "DTCP preview session mismatch");
             stage(
                 host,
@@ -331,20 +438,67 @@ fn receive(
             json!({"id":id,"direction":"recv","peer":peer,"peerName":name,"kind":"file","files":names,"bytes":total,"done":0,"state":"pending"}),
         );
     }
-    let mut run = || -> Result<()> {
+    let run = || -> Result<()> {
+        if total > 0 {
+            let folder = (host.config)()["folder"].as_str().unwrap_or("").to_owned();
+            if !folder.is_empty() {
+                if let Some(free) = hshare_common::available_space(Path::new(&folder)) {
+                    if free < total.saturating_add(4 << 20) {
+                        cmd.terminal("notEnoughSpace", "spaceOK");
+                        bail!("dtcp: insufficient storage space");
+                    }
+                }
+            }
+        }
         if !cmd.decide(
             host,
             json!({"id":id,"peer":name,"files":names,"sizes":sizes,"size":total,"kind":"file"}),
         )? {
-            let _ = cmd.send("reject");
+            cmd.terminal("reject", "rejectOK");
             bail!("dtcp: transfer rejected by user")
         }
         if preview.is_some() {
             (host.event)("task", json!({"id":id,"state":"running"}));
-            thread::sleep(Duration::from_millis(500).saturating_sub(at.elapsed()));
+            let until = at + Duration::from_millis(500);
+            while Instant::now() < until {
+                let wait = until.saturating_duration_since(Instant::now());
+                match cmd.lines.recv_timeout(wait) {
+                    Ok(line) => cmd.handle(&line?)?,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        bail!("dtcp: transfer canceled by peer")
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => break,
+                }
+            }
+        }
+        // Only advertise a port after acceptance and a successful bind.
+        // Fixed-port clients keep the plain previewOK / confirm exchange.
+        let receiver = match socket {
+            Some(receiver) => receiver,
+            None => {
+                let port = (host.config)()["dfile_port"]
+                    .as_u64()
+                    .and_then(|n| u16::try_from(n).ok())
+                    .filter(|n| *n != 0)
+                    .unwrap_or(DFILE_PORT);
+                match dfile::Receiver::bind(host, port) {
+                    Err(err)
+                        if err
+                            .downcast_ref::<io::Error>()
+                            .is_some_and(|e| e.kind() == io::ErrorKind::AddrInUse) =>
+                    {
+                        dfile::Receiver::bind(host, 0)?
+                    }
+                    result => result?,
+                }
+            }
+        };
+        if preview.is_some() && receiver.port() != DFILE_PORT {
+            cmd.send(&format!("commonCmd#dfilePort:{}", receiver.port()))?;
         }
         cmd.send("confirm")?;
         let mut admission = None;
+        let mut reply = None;
         loop {
             // Some senders close the command channel immediately after
             // DFile. EOF can finish a preview only if all files were saved.
@@ -356,25 +510,21 @@ fn receive(
             match command(&line) {
                 "dfileCreateSocketServerReq" | "dfileCreateSocketServerPortReq" => {
                     if admission.is_none() {
-                        if socket.is_none() {
-                            let port = (host.config)()["dfile_port"]
-                                .as_u64()
-                                .and_then(|n| u16::try_from(n).ok())
-                                .filter(|n| *n != 0)
-                                .unwrap_or(DFILE_PORT);
-                            socket = Some(dfile::Receiver::bind(host, port)?);
-                        }
-                        admission = Some(socket.as_ref().unwrap().allow(
-                            ip,
-                            host,
-                            &id,
-                            preview.as_ref(),
-                        )?);
+                        admission = Some(receiver.allow(ip, host, &id, preview.as_ref())?);
                     }
                     cmd.send("DfileStartServerOk")?;
                 }
-                "DfileFinishOk" | "DfileBatchFinishOk" | "finish" | "finishOK"
-                | "DFTP_SEND_OVER" | "dftpsendOK" => break,
+                // A batch boundary is not the end of the DTCP session.
+                "DfileBatchFinishOk" => continue,
+                "DfileFinishOk" => {
+                    reply = Some("finish");
+                    break;
+                }
+                "finish" => {
+                    reply = Some("finishOK");
+                    break;
+                }
+                "finishOK" | "DFTP_SEND_OVER" | "dftpsendOK" => break,
                 _ => cmd.handle(&line)?,
             }
         }
@@ -382,6 +532,11 @@ fn receive(
             admission
                 .ok_or_else(|| anyhow!("DFile session missing"))?
                 .completed(p)?;
+        }
+        if reply == Some("finish") {
+            cmd.terminal("finish", "finishOK");
+        } else if let Some(response) = reply {
+            let _ = cmd.send(response);
         }
         Ok(())
     };
@@ -418,4 +573,55 @@ pub fn receive_p2p(
 pub(crate) fn receive_lan(cmd: TcpStream, host: &Host, rx: Arc<dfile::Receiver>) -> Result<()> {
     let peer = cmd.peer_addr()?.ip().to_string();
     receive(cmd, None, host, &peer, Some(rx))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, TcpListener};
+
+    #[test]
+    fn parses_optional_dfile_port() {
+        assert_eq!(parse_dfile_port("DfileStartServerOk"), None);
+        assert_eq!(parse_dfile_port("DfileStartServerOk#63128"), Some(63128));
+        assert_eq!(parse_dfile_port("DfileStartServerOk:63129"), Some(63129));
+        assert_eq!(parse_dfile_port("dfilePort:63130"), Some(63130));
+        assert_eq!(parse_dfile_port("dfilePort#0"), None);
+        assert_eq!(parse_dfile_port("confirm"), None);
+        assert_eq!(
+            parse_dfile_port("commonCmd#other:1#dfilePort:60123"),
+            Some(60123)
+        );
+        for bad in [
+            "commonCmd#dfilePort:0",
+            "commonCmd#dfilePort:65536",
+            "commonCmd#xdfilePort:22",
+            "commonCmd#dfilePort:2x",
+        ] {
+            assert_eq!(parse_dfile_port(bad), None);
+        }
+    }
+
+    #[test]
+    fn not_enough_space_acknowledges_with_space_ok() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let peer = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let mut line = String::new();
+            r.read_line(&mut line).unwrap();
+            assert_eq!(line.trim(), "Huawei.DTCP.Version:700");
+            s.write_all(b"Huawei.DTCP.Version:700\nnotEnoughSpace\n")
+                .unwrap();
+            line.clear();
+            r.read_line(&mut line).unwrap();
+            assert_eq!(line.trim(), "spaceOK");
+        });
+        let stream = TcpStream::connect(addr).unwrap();
+        let mut cmd = Commands::start(stream).unwrap();
+        let line = cmd.read(Duration::from_secs(2)).unwrap();
+        assert!(cmd.handle(&line).is_err());
+        peer.join().unwrap();
+    }
 }

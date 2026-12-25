@@ -1,6 +1,6 @@
 use hshare_common::{File, Host};
 use hshare_transfer::{
-    listen, read_preview, receive_legacy, receive_p2p, send_lan, send_legacy, send_p2p,
+    listen, read_preview, receive_legacy, receive_p2p, send_lan, send_legacy, send_p2p, Preview,
 };
 use serde_json::{json, Value};
 use std::{
@@ -154,6 +154,9 @@ fn reject_before_preview_is_distinct() {
         .unwrap();
     let err = send_lan(cmd, 1234, &[], |_, _| {}).unwrap_err();
     assert!(err.contains("previewOK=false"), "{err}");
+    let mut lines = BufReader::new(peer).lines();
+    assert_eq!(lines.next().unwrap().unwrap(), "Huawei.DTCP.Version:700");
+    assert_eq!(lines.next().unwrap().unwrap(), "rejectOK");
 }
 
 #[test]
@@ -176,7 +179,7 @@ fn dtcp_preview_confirm_or_reject() {
             data_rx
         });
         let peer = thread::spawn(move || receive_p2p(rx, preview_rx, &receiver, "test"));
-        let result = send_p2p(cmd, || Ok(data), udp.dfile_port(), &sender, "tx", &files);
+        let result = send_p2p(cmd, || Ok(data), 0, &sender, "tx", &files);
         let inbound = peer.join().unwrap();
         let _data = reader.join().unwrap();
         if accept {
@@ -222,7 +225,7 @@ fn dtcp_keepalive_cancel_during_decision() {
     s.write_all(b"Negotiate#17\nSendPreviewRest\nKeepAlive\ncancel\n")
         .unwrap();
     assert_eq!(lines.next().unwrap().unwrap(), "KeepAliveACK");
-    assert_eq!(lines.next().unwrap().unwrap(), "cancelACK");
+    assert_eq!(lines.next().unwrap().unwrap(), "cancelOK");
     drop(release);
 }
 
@@ -252,7 +255,11 @@ fn native_dftp_declined_with_explicit_response() {
     }
     s.write_all(b"dfileCreateSocketServerPortReq\n").unwrap();
     assert_eq!(lines.next().unwrap().unwrap(), "DfileStartServerOk");
-    s.write_all(b"DfileBatchFinishOk\n").unwrap();
+    s.write_all(b"DfileBatchFinishOk\nKeepAlive\n").unwrap();
+    assert_eq!(lines.next().unwrap().unwrap(), "KeepAliveACK");
+    s.write_all(b"DfileFinishOk\n").unwrap();
+    assert_eq!(lines.next().unwrap().unwrap(), "finish");
+    writeln!(s, "finishOK").unwrap();
 }
 
 #[test]
@@ -325,4 +332,202 @@ fn lost_middle_and_tail_blocks_recovered() {
     send_lan(cmd, port, &files, |_, _| {}).unwrap();
     assert_eq!(relay.join().unwrap(), ([true, true], true));
     verify(dst.path(), &files);
+}
+
+// A scripted peer, independent of HShare's packet encoder and DTCP parser.
+#[test]
+fn negotiated_port_mtu_retransmit_and_finish_handshake() {
+    let (cmd, mut peer) = pair();
+    let udp = UdpSocket::bind((LOCAL, 0)).unwrap();
+    let port = udp.local_addr().unwrap().port();
+    let script = thread::spawn(move || {
+        let wait = Some(Duration::from_secs(3));
+        peer.set_read_timeout(wait).unwrap();
+        udp.set_read_timeout(wait).unwrap();
+        let mut lines = BufReader::new(peer.try_clone().unwrap()).lines();
+        assert_eq!(lines.next().unwrap().unwrap(), "Huawei.DTCP.Version:700");
+        writeln!(
+            peer,
+            "Huawei.DTCP.Version:800:1:0:usbAbilityName:0\nKeepAlive\n-55\npreviewOK\ncommonCmd#dfilePort:{port}\nconfirm"
+        )
+        .unwrap();
+        assert_eq!(lines.next().unwrap().unwrap(), "KeepAliveACK");
+        assert_eq!(lines.next().unwrap().unwrap(), "dfileCreateSocketServerReq");
+        writeln!(peer, "DfileStartServerOk").unwrap();
+        let mut buf = [0; 2048];
+        let (n, addr) = udp.recv_from(&mut buf).unwrap();
+        assert_eq!(
+            &buf[..n],
+            &[8, 0, 0, 0, 0, 0, 0, 8, 5, 192, 0, 1, 0, 0, 0, 1]
+        );
+        udp.connect(addr).unwrap();
+        udp.send(&[8, 0, 0, 0, 0, 0, 0, 8, 4, 0, 0, 1, 0, 0, 0, 1])
+            .unwrap();
+        let n = udp.recv(&mut buf).unwrap();
+        assert_eq!(
+            &buf[..n],
+            &[1, 0, 0, 0, 0, 1, 0, 15, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 7, 229, 0, 1, b'x']
+        );
+        udp.send(&[2, 0, 0, 0, 0, 1, 0, 2, 0, 1]).unwrap();
+        for (seq, flags, len) in [(0, 0, 1024), (1, 1, 1024), (2, 3, 15)] {
+            assert_eq!(udp.recv(&mut buf).unwrap(), len);
+            assert_eq!(&buf[..6], &[4, flags, 0, 0, 0, 1]);
+            assert_eq!(&buf[8..14], &[0, 1, 0, 0, 0, seq]);
+        }
+        writeln!(peer, "KeepAlive").unwrap();
+        assert_eq!(lines.next().unwrap().unwrap(), "KeepAliveACK");
+        udp.send(&[
+            5, 0, 0, 0, 0, 1, 0, 12, 0, 200, 0, 0, 0, 1, 0, 1, 0, 0, 0, 1,
+        ])
+        .unwrap();
+        assert_eq!(udp.recv(&mut buf).unwrap(), 1024);
+        assert_eq!(&buf[..14], &[4, 5, 0, 0, 0, 1, 3, 248, 0, 1, 0, 0, 0, 1]);
+        assert_eq!(&buf[14..1024], &[42; 1010]);
+        udp.send(&[6, 0, 0, 0, 0, 1, 0, 2, 0, 1]).unwrap();
+        for _ in 0..3 {
+            let n = udp.recv(&mut buf).unwrap();
+            assert_eq!(&buf[..n], &[7, 0, 0, 0, 0, 1, 0, 0]);
+        }
+        assert_eq!(lines.next().unwrap().unwrap(), "DfileFinishOk");
+        writeln!(peer, "DfilePercent#100\nfinish").unwrap();
+        assert_eq!(lines.next().unwrap().unwrap(), "finishOK");
+    });
+    let file = File {
+        name: "x".into(),
+        path: Default::default(),
+        size: 2021,
+        inline: Some(vec![42; 2021].into()),
+    };
+    let result = send_lan(cmd, 0, &[file], |_, _| {});
+    script.join().unwrap();
+    result.unwrap();
+}
+
+#[test]
+fn cancel_while_waiting_for_udp_setting() {
+    let (cmd, mut peer) = pair();
+    let udp = UdpSocket::bind((LOCAL, 0)).unwrap();
+    let port = udp.local_addr().unwrap().port();
+    let script = thread::spawn(move || {
+        let wait = Some(Duration::from_secs(3));
+        peer.set_read_timeout(wait).unwrap();
+        udp.set_read_timeout(wait).unwrap();
+        let mut lines = BufReader::new(peer.try_clone().unwrap()).lines();
+        writeln!(
+            peer,
+            "Huawei.DTCP.Version:600\n-7\nconfirm\nDfileStartServerOk"
+        )
+        .unwrap();
+        assert_eq!(lines.next().unwrap().unwrap(), "Huawei.DTCP.Version:700");
+        assert_eq!(lines.next().unwrap().unwrap(), "dfileCreateSocketServerReq");
+        udp.recv_from(&mut [0; 128]).unwrap();
+        writeln!(peer, "KeepAlive\ncancel").unwrap();
+        assert_eq!(lines.next().unwrap().unwrap(), "KeepAliveACK");
+        assert_eq!(lines.next().unwrap().unwrap(), "cancelOK");
+        assert!(lines.next().is_none());
+    });
+    let file = File {
+        name: "x".into(),
+        path: Default::default(),
+        size: 1,
+        inline: Some(vec![42].into()),
+    };
+    let err = send_lan(cmd, port, &[file], |_, _| {}).unwrap_err();
+    script.join().unwrap();
+    assert!(err.contains("canceled by peer"), "{err}");
+}
+
+#[test]
+fn local_abort_completes_cancel_exchange() {
+    let (cmd, mut peer) = pair();
+    let script = thread::spawn(move || {
+        peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut lines = BufReader::new(peer.try_clone().unwrap()).lines();
+        writeln!(
+            peer,
+            "Huawei.DTCP.Version:900\n-1\nconfirm\nDfileStartServerOk"
+        )
+        .unwrap();
+        assert_eq!(lines.next().unwrap().unwrap(), "Huawei.DTCP.Version:700");
+        assert_eq!(lines.next().unwrap().unwrap(), "dfileCreateSocketServerReq");
+        assert_eq!(lines.next().unwrap().unwrap(), "cancel");
+        writeln!(peer, "cancelOK").unwrap();
+        assert_eq!(lines.next().unwrap().unwrap(), "cancelACK");
+    });
+    let err = send_lan(cmd, 0, &[], |_, _| {}).unwrap_err();
+    script.join().unwrap();
+    assert!(err.contains("invalid DFile count"));
+}
+
+#[test]
+fn receive_two_batches_on_announced_port() {
+    let dst = tempfile::tempdir().unwrap();
+    // The configured UDP port is busy. No listener may replace its owner.
+    let occupied = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+    let busy = occupied.local_addr().unwrap().port();
+    let (receiver, events) = host(dst.path(), busy, true);
+    let (mut peer, cmd) = pair();
+    let (tx, rx) = mpsc::channel();
+    let worker = thread::spawn(move || receive_p2p(cmd, rx, &receiver, "phone"));
+    let wait = Some(Duration::from_secs(3));
+    peer.set_read_timeout(wait).unwrap();
+    let mut lines = BufReader::new(peer.try_clone().unwrap()).lines();
+    writeln!(peer, "Huawei.DTCP.Version:900:1:0").unwrap();
+    assert_eq!(lines.next().unwrap().unwrap(), "Huawei.DTCP.Version:700");
+    let session = lines.next().unwrap().unwrap();
+    writeln!(peer, "KeepAlive").unwrap();
+    assert_eq!(lines.next().unwrap().unwrap(), "KeepAliveACK");
+    tx.send(Preview {
+        session,
+        sender: "Phone".into(),
+        total: 2,
+        files: vec![("a".into(), 1), ("b".into(), 1)],
+    })
+    .unwrap();
+    assert_eq!(lines.next().unwrap().unwrap(), "previewOK");
+    let announcement = lines.next().unwrap().unwrap();
+    let port = announcement
+        .strip_prefix("commonCmd#dfilePort:")
+        .unwrap()
+        .parse::<u16>()
+        .unwrap();
+    assert_ne!(busy, port);
+    assert_eq!(lines.next().unwrap().unwrap(), "confirm");
+    writeln!(peer, "dfileCreateSocketServerReq").unwrap();
+    assert_eq!(lines.next().unwrap().unwrap(), "DfileStartServerOk");
+    let udp = UdpSocket::bind((LOCAL, 0)).unwrap();
+    udp.connect((LOCAL, port)).unwrap();
+    udp.set_read_timeout(wait).unwrap();
+    let mut buf = [0; 128];
+    for (batch, name) in [(1, b'a'), (2, b'b')] {
+        udp.send(&[
+            1, 0, 0, 0, 0, batch, 0, 15, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, name,
+        ])
+        .unwrap();
+        let n = udp.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n], &[2, 0, 0, 0, 0, batch, 0, 2, 0, 1]);
+        udp.send(&[4, 3, 0, 0, 0, batch, 0, 7, 0, 1, 0, 0, 0, 0, name])
+            .unwrap();
+        for kind in [5, 6] {
+            udp.recv(&mut buf).unwrap();
+            assert_eq!(buf[0], kind);
+        }
+        udp.send(&[7, 0, 0, 0, 0, batch, 0, 0]).unwrap();
+        if batch == 1 {
+            writeln!(peer, "DfileBatchFinishOk\nKeepAlive").unwrap();
+            assert_eq!(lines.next().unwrap().unwrap(), "KeepAliveACK");
+        }
+    }
+    writeln!(peer, "DfileFinishOk").unwrap();
+    assert_eq!(lines.next().unwrap().unwrap(), "finish");
+    writeln!(peer, "finishOK").unwrap();
+    worker.join().unwrap().unwrap();
+    for name in ["a", "b"] {
+        assert_eq!(fs::read(dst.path().join(name)).unwrap(), name.as_bytes());
+    }
+    let progress: Vec<_> = events
+        .try_iter()
+        .filter_map(|(_, v)| v["done"].as_u64())
+        .collect();
+    assert_eq!(progress, [0, 1, 2]);
 }

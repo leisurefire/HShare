@@ -5,6 +5,7 @@ mod receive;
 mod send;
 mod wire;
 pub(crate) use send::send;
+pub(crate) use wire::MAX_FILE_SIZE;
 
 use crate::{dtcp, next_id, Preview};
 use anyhow::{ensure, Result};
@@ -20,16 +21,32 @@ use std::{
         Arc, LazyLock, Mutex, Weak,
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use wire::Entry;
 
-#[derive(Default)]
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(60);
+
 struct Received {
     remaining: Option<Vec<(String, u64)>>,
     count: usize,
     bytes: u64,
+    received: u64,
+    last_emit: Instant,
     error: Option<String>,
+}
+
+impl Default for Received {
+    fn default() -> Self {
+        Self {
+            remaining: None,
+            count: 0,
+            bytes: 0,
+            received: 0,
+            last_emit: Instant::now() - PROGRESS_INTERVAL,
+            error: None,
+        }
+    }
 }
 
 struct Permit {
@@ -60,24 +77,44 @@ impl Permit {
         if let Some(remaining) = &mut state.remaining {
             let mut next = remaining.clone();
             for entry in entries {
-                let Some(i) = next.iter().position(|(name, _)| name == &entry.name) else {
+                let Some(i) = next
+                    .iter()
+                    .position(|(name, size)| name == &entry.name && *size == entry.size)
+                else {
                     return false;
                 };
-                if next[i].1 != entry.size {
-                    return false;
-                }
-                next.remove(i);
+                next.swap_remove(i);
             }
             *remaining = next;
         }
         true
     }
 
-    fn delivered(&self, entry: &Entry) {
+    fn progress(&self, delta: u64) {
+        if delta == 0 {
+            return;
+        }
+        let Some(id) = &self.task else {
+            return;
+        };
+        let mut state = self.state.lock().unwrap();
+        state.received = state.received.saturating_add(delta);
+        if state.last_emit.elapsed() < PROGRESS_INTERVAL {
+            return;
+        }
+        state.last_emit = Instant::now();
+        let done = state.received;
+        drop(state);
+        (self.host.event)("task", json!({"id":id,"done":done}));
+    }
+
+    fn delivered(&self, entry: &Entry, final_block: u64) {
         let mut state = self.state.lock().unwrap();
         state.bytes += entry.size;
         state.count += 1;
-        let done = state.bytes;
+        state.received += final_block;
+        state.last_emit = Instant::now();
+        let done = state.received;
         drop(state);
         if let Some(id) = &self.task {
             (self.host.event)("task", json!({"id":id,"done":done}));
@@ -107,6 +144,10 @@ pub(crate) struct Receiver {
 }
 
 impl Receiver {
+    pub(super) fn port(&self) -> u16 {
+        self.port
+    }
+
     pub(crate) fn bind(host: &Host, port: u16) -> Result<Arc<Self>> {
         let mut ports = PORTS.lock().unwrap();
         if let Some(receiver) = ports.get(&port).and_then(Weak::upgrade) {

@@ -3,6 +3,18 @@ use anyhow::{ensure, Result};
 use byteorder::{BigEndian as BE, ReadBytesExt, WriteBytesExt};
 
 pub const BLOCK: usize = 1458;
+pub const MIN_MTU: u16 = 512;
+
+pub fn negotiated_stride(mtu: u16) -> Result<usize> {
+    // Zero or an omitted MTU means use the legacy default. Keep the local
+    // datagram ceiling even when the peer advertises a larger interface.
+    if mtu == 0 {
+        return Ok(BLOCK);
+    }
+    ensure!(mtu >= MIN_MTU, "DFile MTU too small");
+    Ok((usize::from(mtu) - 14).min(BLOCK))
+}
+pub const MAX_FILE_SIZE: u64 = 64u64 << 30;
 pub const LIST: u8 = 1;
 pub const ACK: u8 = 2;
 pub const DATA: u8 = 4;
@@ -81,7 +93,7 @@ pub fn parse_list(mut b: &[u8]) -> Result<Vec<Entry>> {
         };
         ensure!(ids.insert(id), "duplicate DFile ID");
         let size = b.read_u64::<BE>()?;
-        ensure!(size <= 4u64 << 30, "DFile size exceeds 4 GiB");
+        ensure!(size <= MAX_FILE_SIZE, "DFile size exceeds 64 GiB");
         let n = b.read_u16::<BE>()? as usize;
         ensure!(n > 0 && n <= b.len(), "invalid DFile name length");
         entries.push(Entry {
@@ -116,5 +128,18 @@ mod tests {
         for len in 0..payload.len() {
             assert!(parse_list(&payload[..len]).is_err());
         }
+        let large = [Entry {
+            id: 1,
+            size: 6u64 << 30,
+            name: "video.mp4".into(),
+        }];
+        let large_payload = list(&large).unwrap();
+        assert_eq!(parse_list(&large_payload).unwrap(), large);
+        let huge = [Entry {
+            id: 1,
+            size: MAX_FILE_SIZE + 1,
+            name: "too_big.bin".into(),
+        }];
+        assert!(parse_list(&list(&huge).unwrap()).is_err());
     }
 }

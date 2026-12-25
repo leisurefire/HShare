@@ -70,10 +70,16 @@ fn decode(input: &mut impl Read) -> Result<Preview> {
         string(r)?; // display name
         let size = r.read_u64::<BE>()?;
         string(r)?; // MIME
-        ensure!(!name.is_empty() && size <= 4 << 30, "invalid DFile entry");
+        ensure!(
+            !name.is_empty() && size <= crate::dfile::MAX_FILE_SIZE,
+            "invalid DFile entry"
+        );
         files.push((name, size));
     }
-    let bytes = files.iter().map(|(_, size)| *size).sum::<u64>();
+    let bytes = files
+        .iter()
+        .try_fold(0u64, |acc, (_, size)| acc.checked_add(*size))
+        .ok_or_else(|| anyhow::anyhow!("DTCP:Data file sizes overflow"))?;
     ensure!(total == bytes, "DTCP:Data file sizes do not match preview");
     Ok(Preview {
         session,
