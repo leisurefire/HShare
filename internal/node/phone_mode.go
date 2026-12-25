@@ -1,12 +1,16 @@
 package node
 
-import "errors"
+import (
+	"errors"
+
+	"honshare/internal/ui"
+)
 
 // PausePhoneDiscovery hands UDP 5684 to the in-process LAN session. Keep the existing
 // HShare PC listener and WinRT bridge alive so the switch is reversible.
 func (n *Node) PausePhoneDiscovery() error {
 	if !n.p2pMu.TryLock() {
-		return errors.New("正在直连，请稍后再切换")
+		return errors.New(ui.Text("正在直连，请稍后再切换", "Wait for Wi-Fi Direct to finish before switching."))
 	}
 	defer n.p2pMu.Unlock()
 	if n.phonePaused.Load() {

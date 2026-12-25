@@ -10,6 +10,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"honshare/internal/ui"
 )
 
 type File struct {
@@ -28,10 +30,10 @@ func Inspect(path string) (File, error) {
 		return File{}, err
 	}
 	if !info.IsDir() && !info.Mode().IsRegular() {
-		return File{}, fmt.Errorf("不支持链接或特殊文件：%s", path)
+		return File{}, fmt.Errorf(ui.Text("不支持链接或特殊文件：%s", "Links and special files are unsupported: %s"), path)
 	}
 	if info.IsDir() && !filepath.IsLocal(filepath.Base(abs)) {
-		return File{}, fmt.Errorf("请选择具体文件夹：%s", path)
+		return File{}, fmt.Errorf(ui.Text("请选择具体文件夹：%s", "Select a specific folder: %s"), path)
 	}
 	return File{abs, info}, nil
 }
@@ -80,7 +82,7 @@ func Prepare(paths []string) ([]File, func(), error) {
 		}
 		if err != nil {
 			cleanup()
-			return nil, nil, fmt.Errorf("打包 %s 失败：%w", f.Name(), err)
+			return nil, nil, fmt.Errorf(ui.Text("打包 %s 失败：%w", "Could not zip %s: %w"), f.Name(), err)
 		}
 	}
 	return files, cleanup, nil
@@ -108,7 +110,7 @@ func pack(root File, dest string) error {
 			return filepath.SkipDir // the selection may contain the temp directory
 		}
 		if !info.Mode().IsRegular() && !info.IsDir() {
-			return fmt.Errorf("不支持链接或特殊文件：%s", path)
+			return fmt.Errorf(ui.Text("不支持链接或特殊文件：%s", "Links and special files are unsupported: %s"), path)
 		}
 		rel, err := filepath.Rel(filepath.Dir(root.Path), path)
 		if err != nil {
@@ -116,7 +118,7 @@ func pack(root File, dest string) error {
 		}
 		name := filepath.ToSlash(rel)
 		if !fs.ValidPath(name) || strings.ContainsAny(name, "\\:") {
-			return fmt.Errorf("不支持的 ZIP 路径：%s", name)
+			return fmt.Errorf(ui.Text("不支持的 ZIP 路径：%s", "Unsupported ZIP path: %s"), name)
 		}
 		h, err := zip.FileInfoHeader(info)
 		if err != nil {
@@ -143,11 +145,11 @@ func pack(root File, dest string) error {
 			return err
 		}
 		if !os.SameFile(info, current) {
-			return fmt.Errorf("文件已替换：%s", path)
+			return fmt.Errorf(ui.Text("文件已替换：%s", "File replaced: %s"), path)
 		}
 		n, err := io.Copy(w, in)
 		if err == nil && n != info.Size() {
-			return fmt.Errorf("文件大小已改变：%s", path)
+			return fmt.Errorf(ui.Text("文件大小已改变：%s", "File size changed: %s"), path)
 		}
 		return err
 	})
