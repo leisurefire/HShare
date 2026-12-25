@@ -70,7 +70,6 @@ const english={
   "发送为 ZIP": "Send as ZIP",
   "移除": "Remove",
   "请确认手机已开启分享": "Check that sharing is on",
-  "发送时临时切换广播": "Advertising switches during transfer",
   "打包中…": "Zipping…",
   "发送中…": "Sending…",
   "发送": "Send",
@@ -78,8 +77,8 @@ const english={
   "文字消息": "Text message",
   "来自": "From",
   "发给": "To",
-  "收发文件 SHA-256 一致": "SHA-256 match",
-  "还没有传输记录": "No transfers yet",
+  "多媒体预览": "Media preview",
+  "传输失败": "Transfer failed",
   "接收请求": "Incoming request",
   "来自局域网。请核对发送设备和文件数量，仅接收你正在等待的文件。": "Check the sender and file count on this network. Only accept files you expect.",
   "拒绝": "Decline",
@@ -107,8 +106,6 @@ const english={
   "文件和文字": "Files and text",
   "仅文件": "Files only",
   "优先尝试与蓝牙适配器匹配的 Intel、Realtek、Qualcomm 或 MediaTek 驱动。Realtek 还可使用配套组件。遇到服务冲突或无法启动时，改用 Windows 广播。": "Try the matching Intel, Realtek, Qualcomm or MediaTek driver first. Realtek can also use an optional DLL. If services conflict or startup fails, use Windows advertising.",
-  "仅使用系统接口，尽量广播完整设备信息。资源不足时尝试 Windows 标准广播。": "Use Windows to advertise as much device information as possible. Fall back to standard advertising if needed.",
-  "查找时只广播电脑简称。发送前临时切到 Windows 兼容或标准广播，结束后恢复精简广播。": "Advertise a short name. Switch to compatibility or standard mode while sending, then return to compact mode.",
   "使用系统基础广播。部分手机可能看不到这台电脑。": "Use standard Windows advertising. Some phones may not detect this PC.",
   "使用本机 Intel 驱动提供的多广播接口。": "Use the Intel driver’s multi-advertising interface.",
   "直接调用本机 Realtek BtFilter 驱动多广播接口，无需厂商 DLL。": "Call the native Realtek BtFilter multi-advertising driver directly without vendor DLLs.",
@@ -170,7 +167,6 @@ const english={
   "Qualcomm 增强": "Qualcomm enhanced",
   "MediaTek 增强": "MediaTek enhanced",
   "Windows 兼容（实验）": "Windows compatibility (beta)",
-  "精简广播（实验）": "Compact (beta)",
   "Windows 标准": "Windows standard",
   "Realtek 组件增强": "Realtek DLL",
   "请先切回所有人可发现，再更改广播方式。": "Set visibility to Everyone before changing advertising.",
@@ -193,6 +189,12 @@ const english={
   "已注册 · 驱动广播": "Registered · Driver advertising",
   "未就绪": "Not ready",
   "未启动": "Not started",
+  "精简广播": "Compact",
+  "查找时广播电脑简称。发送前会临时切换广播，结束后恢复。": "Advertise a short device name. Temporarily switch profiles for sending, then return to compact mode.",
+  "广播未启动": "Advertising inactive",
+  "使用系统接口广播设备标识，并尝试附加设备名及关联信息。": "Use Windows to advertise the device identifier and include the device name and association data when available.",
+  "已减少接收服务的附加数据，主广播仍在运行。": "The main advertisement is active with reduced GATT service data.",
+  "详见下方广播诊断信息。": "See advertising diagnostics below.",
   "支持": "Supported",
   "未检测到": "Not detected",
   "组件已安装，默认蓝牙未匹配": "Installed, but the default adapter does not match.",
@@ -206,8 +208,6 @@ const english={
   "重新检测": "Check again",
   "完成": "Done",
   "Windows 兼容": "Windows compatibility",
-  "精简广播": "Compact",
-  "仅 GATT": "GATT only",
   "广播停止未确认": "Stop unconfirmed",
   "蓝牙未就绪": "Bluetooth unavailable",
   "附近设备": "Nearby devices",
@@ -215,7 +215,7 @@ const english={
   "请先开启手机分享": "Turn on sharing on your phone",
   "发送给": "Send to",
   "选择左侧设备后即可发送": "Select a nearby device to send",
-  "传输记录": "Transfer history",
+  "当前传输": "Active transfers",
   "的": "’s ",
   "本机昵称": "Local name",
   "蓝牙查找": "Bluetooth scan",
@@ -242,8 +242,9 @@ export function count(n:number,kind:'items'|'folders'){
  return n+' '+(n===1?kind.slice(0,-1):kind)
 }
 
-export function incoming(peer:string,kind:string){
+export function incoming(peer:string,kind:string,summary?:string){
  const sender=peer||tr('附近设备')
+ if(summary) return chinese?sender+' 想给您分享 '+summary+'，是否接收？':'Accept '+summary+' from '+sender+'?'
  if(chinese)return '接收 '+sender+' 发来的'+(kind==='text'?'文字':'文件')+'？'
  return 'Accept '+(kind==='text'?'text':'files')+' from '+(peer||'a nearby device')+'?'
 }

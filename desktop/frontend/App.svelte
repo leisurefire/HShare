@@ -1,5 +1,6 @@
 <script lang="ts">
  import {tr,locale,separator,count,incoming} from './i18n'
+ import Thumbnail from './Thumbnail.svelte'
  import Files from './Files.svelte'
  import {onMount} from 'svelte'
  import {Events} from './runtime'
@@ -7,12 +8,12 @@
  import Settings from './Settings.svelte'
  import Icon from './Icon.svelte'
  import logo from '../icon.png'
- import {call,currentStatus,radioMode,errorMessage,type Model} from './model'
+ import {call,currentStatus,errorMessage,type Model} from './model'
  const panel=new URLSearchParams(location.search).get('panel')
  let model=$state.raw<Model>(), target=$state(''), text=$state(''), writing=$state(false), sending=$state(false), problem=$state(''), notice=$state('')
  let radio=$derived(model?.Radio),conflict=$derived(!!model?.Check.Conflicts?.length)
  let busy=$derived(!!model?.Working),scanning=$state(false),dragging=$state(false)
- let mode=$derived(radioMode(radio)),current=$derived(currentStatus(model))
+ let broadcastOff=$derived(!model?.LAN&&!model?.Invisible&&radio?.advertising_ready===false),current=$derived(currentStatus(model))
  function openPanel(page:string){act('OpenPanel',page)}
  async function scan(){
   scanning=true
@@ -36,26 +37,23 @@
    if(previous instanceof HTMLElement)queueMicrotask(()=>previous.focus({preventScroll:true}))
   }}
  }
- let files=$derived(model?.Files??[]), peers=$derived(model?.Peers??[]), tasks=$derived((model?.Tasks??[]).slice().reverse())
+ let files=$derived(model?.Files??[]), peers=$derived(model?.Peers??[]), tasks=$derived((model?.Tasks??[]).filter(t=>['pending','accepted','running'].includes(t.state)).reverse())
  let active=$derived(peers.find(p=>p.Key===target)), request=$derived(model?.Requests?.[0])
  let showDrop=$derived(dragging&&!sending&&!busy&&!request&&!model?.Message)
  let folders=$derived(files.filter(f=>f.Directory).length)
  let total=$derived(files.reduce((n,f)=>n+f.Size,0))
- const states:Record<string,string>={done:tr('已完成'),running:tr('传输中'),accepted:tr('已接受'),pending:tr('等待确认'),rejected:tr('已拒绝'),error:tr('失败'),canceled:tr('已取消')}
- function fail(e:unknown){problem=errorMessage(e)}
+ const states:Record<string,string>={running:tr('传输中'),accepted:tr('已接受'),pending:tr('等待确认')}
+ function fail(e:unknown){
+  problem=errorMessage(e)
+  clearTimeout(errorTimer)
+  errorTimer=setTimeout(()=>problem='',9000)
+ }
+ let errorTimer:ReturnType<typeof setTimeout>
  let seq=0
  async function refresh(){
   const id=++seq
   try{const data=await call<Model>('Snapshot'); if(id!==seq)return
    if(data.LAN!==model?.LAN){target='';writing=false}
-   // Retain immutable completed rows while another transfer reports progress.
-   if(model?.Tasks?.length && data.Tasks?.length){
-    const previous=new Map(model.Tasks.map(t=>[t.id,t]))
-    data.Tasks=data.Tasks.map(t=>{
-     const old=previous.get(t.id)
-     return old&&old.state==='done'&&t.state==='done'&&old.sha256===t.sha256&&old.contentMatch===t.contentMatch?old:t
-    })
-   }
    model=data
    if(target&&!data.Peers?.some(p=>p.Key===target)){
     const same=data.Peers?.filter(p=>p.bleSummary&&'ble:'+p.bleSummary===target)
@@ -75,7 +73,7 @@
  async function send(){
   if(!active||active.Waiting||sending||busy)return
   sending=true;problem='';notice=''
-  try{await call('Send',target,writing,text);if(writing)text=''}
+  try{const result=await call('Send',target,writing,text);if(result!==false&&writing)text=''}
   catch(e){fail(e)}finally{sending=false;await refresh()}
  }
  onMount(()=>{
@@ -87,11 +85,12 @@
   const drop=Events.On('tauri://drag-drop',()=>dragging=false)
   const dropped=Events.On('files-added',()=>{dragging=false;writing=false;refresh()})
   const err=Events.On('problem',e=>fail(e.data))
-  return ()=>{enter();leave();drop();dropped();clean();err();clearTimeout(timer)}
+  const failed=Events.On('transfer-failed',e=>fail(e.data))
+  return ()=>{enter();leave();drop();dropped();clean();err();failed();clearTimeout(errorTimer);clearTimeout(timer)}
  })
  function size(n:number){return n>=1073741824?(n/1073741824).toFixed(2)+' GB':n>=1048576?(n/1048576).toFixed(1)+' MB':n>=1024?(n/1024).toFixed(1)+' KB':n+' B'}
 </script>
-<svelte:window onkeydown={keys}/>
+<svelte:window onkeydown={keys} oncontextmenu={e=>e.preventDefault()}/>
 {#if panel}
  {#if model}
   {#if panel==='profile'}<Profile {model}/>{:else}<Settings {model} initialPage={panel} {refresh}/>{/if}
@@ -108,7 +107,7 @@
  <aside>
   <button class="local flat" title={tr('编辑本机资料和接收目录')} aria-label={tr('编辑本机资料和接收目录')} disabled={!model?.Ready||busy||sending} onclick={()=>openPanel('profile')}>
    <span class="computer"><Icon k="pc" w={34}/></span>
-   <span class="detail"><b title={model?.LANName||model?.Name}>{model?.LANName||model?.Name||tr('本机')}</b><small><i class:online={model?.Ready&&!model.Invisible&&!model.LANFailed&&!model.LANWaiting}></i>{model?.Invisible||model?.LANFailed||model?.LANWaiting?current:model?.Ready?model.Alias||tr('在线'):model?.Failure?tr('启动失败'):tr('正在启动…')}</small></span>
+   <span class="detail"><b title={model?.LANName||model?.Name}>{model?.LANName||model?.Name||tr('本机')}</b><small><i class:online={model?.Ready&&!model.Invisible&&!model.LANFailed&&!model.LANWaiting&&!broadcastOff}></i>{model?.Invisible||model?.LANFailed||model?.LANWaiting||broadcastOff?current:model?.Ready?model.Alias||tr('在线'):model?.Failure?tr('启动失败'):tr('正在启动…')}</small></span>
    <Icon k="arrow" w={14}/>
   </button>
   {#if model?.Check.Windows}
@@ -136,7 +135,7 @@
    {/each}
   </div>
   {#if model?.Check.Windows}
-   {#if model.Issue||!model.LAN&&(conflict||!model.Bluetooth||radio?.gatt_error||radio?.scan_status==='Retrying')}
+   {#if model.Issue||!model.LAN&&(conflict||broadcastOff||!model.Bluetooth||radio?.gatt_error||radio?.scan_status==='Retrying')}
     <button class="attention flat" onclick={()=>openPanel('sharing')}><Icon k="info" w={16}/><span>{model.Issue?tr('查看最近的异常'):conflict?tr('检查分享服务'):tr('检查蓝牙状态')}</span></button>
    {/if}
    <button class="settings flat" onclick={()=>openPanel('privacy')}>
@@ -145,7 +144,7 @@
   {/if}
  </aside>
  <main>
-  <div class="compose" class:sending>
+  <div class="compose" class:sending class:expanded={!tasks.length}>
   <section class="editor">
    {#if showDrop}
     <div class="drop-overlay" role="status"><Icon k="folder" w={40}/><strong>{tr('松开以添加文件或文件夹')}</strong></div>
@@ -171,7 +170,9 @@
     </div>
     <div class="list">
      {#each files as f,i (f.ID)}
-      <div class="row" class:arriving={i<12}><Icon k={f.Directory?'folder':'file'} w={20}/><span class="detail"><b title={f.Name}>{f.Name}</b></span><small>{f.Directory?tr('发送为 ZIP'):size(f.Size)}</small>
+      <div class="row" class:arriving={i<12}>{#if i<8&&!f.Directory}
+        <Thumbnail id={f.ID}/>
+       {:else}<Icon k={f.Directory?'folder':'file'} w={20}/>{/if}<span class="detail"><b title={f.Name}>{f.Name}</b></span><small>{f.Directory?tr('发送为 ZIP'):size(f.Size)}</small>
        <button class="flat square" aria-label={tr('移除')+' '+f.Name} title={tr('移除')} disabled={sending} onclick={()=>act('Remove',f.ID)}><Icon k="x" w={16}/></button>
       </div>
      {/each}
@@ -181,40 +182,41 @@
   <div class="actions">
    <span class="target">{#if active?.Waiting}{tr('请先开启手机分享')}{:else if active}{tr('发送给')} <b>{active.nickname||active.summary}</b>{:else}{tr('选择左侧设备后即可发送')}{/if}</span>
    {#if active?.Uncertain&&!sending}<small>{tr('请确认手机已开启分享')}</small>{/if}
-   {#if active?.bleAddr&&mode==='winrt-compact'&&!model?.Invisible&&!model?.LAN&&!sending}<small>{tr('发送时临时切换广播')}</small>{/if}
    {#if writing}<small>{text.length} / 16000</small>{/if}
    <button class="primary" title="Ctrl+Enter" disabled={!active||active.Waiting||busy||sending||(writing?!text.trim():!files.length)} onclick={send}>{#if sending}<span class="spinner"></span>{:else}<Icon k="send" w={17}/>{/if}{model?.Packing?tr('打包中…'):sending?tr('发送中…'):tr('发送')}</button>
   </div>
   </div>
-  <div class="history-title"><h2>{tr('传输记录')} {#if tasks.length}<small>{tasks.length}</small>{/if}</h2>
+  <div class="activity-title">{#if tasks.length}<h2>{tr('当前传输')} <small>{tasks.length}</small></h2>{/if}
    <button class="flat folder" title={model?.Folder} disabled={!model?.Ready} onclick={()=>act('OpenFolder')}><Icon k="folder" w={19}/>{tr('接收文件夹')}</button>
   </div>
-  <section class="history">
+  {#if tasks.length}<section class="active-tasks">
    {#each tasks as t (t.id)}
     <div class="task" class:transferring={t.state==='running'}>
      <span class="badge" class:received={t.direction==='recv'}><Icon k={t.direction==='recv'?'down':'up'} w={17}/></span>
      <span class="detail"><b title={t.files?.join(separator)}>{t.kind==='text'?tr('文字消息'):t.files?.join(separator)||tr('文件')}</b>
       <small>{t.direction==='recv'?tr('来自'):tr('发给')} {t.peerName} · {new Date(t.started).toLocaleTimeString(locale,{hour:'2-digit',minute:'2-digit'})}{t.bytes?' · '+size(t.bytes):''}</small>
-      {#if t.error}<small class="bad" title={errorMessage(t.error)}>{errorMessage(t.error)}</small>{/if}
-      {#if t.sha256}<small class:ok={t.contentMatch} title={t.sha256} style="user-select:text">{t.contentMatch?tr('收发文件 SHA-256 一致'):'SHA-256'} · {t.sha256.slice(0,16)}…</small>{/if}
      </span>
      {#if t.state==='running' && t.bytes>0}
       {@const percent=Math.max(0,Math.min(100,Math.floor(t.done/t.bytes*100)))}
       <div class="meter"><progress aria-label={states.running} value={t.done} max={t.bytes}></progress><small>{percent}%</small></div>
      {:else if ['pending','accepted','running'].includes(t.state)}<span class="spinner"></span>{/if}
-     <small class="task-state" class:ok={t.state==='done'} class:bad={!!t.error}>{#if t.state==='done'}<Icon k="tick" w={14}/>{/if}{states[t.state]??t.state}</small>
+     <small class="task-state">{states[t.state]}</small>
     </div>
-   {:else}
-    <div class="empty"><Icon k="history" w={24}/> {tr('还没有传输记录')}</div>
    {/each}
-  </section>
+  </section>{/if}
  </main>
 </div>
 {#if request}
  {#key request.ID}
  <div class="veil"><div class="modal" use:focusDialog role="dialog" aria-modal="true" aria-label={tr('接收请求')}>
-  <h2>{incoming(request.Peer,request.Kind)}</h2>
-  {#if request.Files?.length}<p class="message">{request.Files.join(separator)} · {size(request.Size)}</p>{/if}
+  <h2>{incoming(request.Peer,request.Kind,request.Summary)}</h2>
+  <div class="offer-body">
+   {#if request.Thumbnail && /^data:image\/(png|jpeg);base64,/.test(request.Thumbnail)}
+    <img class="media-preview" src={request.Thumbnail} alt={tr('多媒体预览')} onerror={e=>e.currentTarget.setAttribute('hidden','')}/>
+   {/if}
+   {#if request.Files?.length}<p class="message">{request.Files.join(separator)}</p>{/if}
+  </div>
+  {#if request.Size>0}<b class="offer-size">{size(request.Size)}</b>{/if}
   {#if request.ID.startsWith('hr:')}<p>{tr('来自局域网。请核对发送设备和文件数量，仅接收你正在等待的文件。')}</p>{/if}
   <footer><button onclick={()=>act('Decide',request.ID,false)}>{tr('拒绝')}</button><button class="primary" onclick={()=>act('Decide',request.ID,true)}>{tr('接收')}</button></footer>
  </div></div>

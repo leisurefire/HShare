@@ -25,8 +25,8 @@
  let radio=$derived(model?.Radio),conflict=$derived(!!model?.Check.Conflicts?.length)
  const hints:Record<string,string>={
   auto:tr('优先尝试与蓝牙适配器匹配的 Intel、Realtek、Qualcomm 或 MediaTek 驱动。Realtek 还可使用配套组件。遇到服务冲突或无法启动时，改用 Windows 广播。'),
-  'winrt-compat':tr('仅使用系统接口，尽量广播完整设备信息。资源不足时尝试 Windows 标准广播。'),
-  'winrt-compact':tr('查找时只广播电脑简称。发送前临时切到 Windows 兼容或标准广播，结束后恢复精简广播。'),
+  'winrt-compat':tr('使用系统接口广播设备标识，并尝试附加设备名及关联信息。'),
+  'winrt-compact':tr('查找时广播电脑简称。发送前会临时切换广播，结束后恢复。'),
   winrt:tr('使用系统基础广播。部分手机可能看不到这台电脑。'),
   'intel-ioctl':tr('使用本机 Intel 驱动提供的多广播接口。'),
   'realtek-ioctl':tr('直接调用本机 Realtek BtFilter 驱动多广播接口，无需厂商 DLL。'),
@@ -74,7 +74,7 @@
  let requested=$state('')
  let selection=$derived.by(()=>{
   const id=requested||model.Preference
-  return !id||(id in enhancedModes&&!detected.includes(id))?'winrt-compat':id
+  return ['auto','winrt','winrt-compat','winrt-compact',...detected].includes(id)?id:'winrt-compat'
  })
  onMount(()=>{
   navigate(initialPage)
@@ -94,7 +94,7 @@
    else await call('Recheck')
    result=mode?tr('已应用并记住选择'):quiet?'':tr('已重新检测')
   }catch(e){fail(e)}
-  finally{await refresh();busy=false}
+  finally{await refresh();if(mode)requested='';busy=false}
  }
 
 </script>
@@ -170,7 +170,7 @@
      </button>
     {/each}
    </div>
-   <div class="active-method" role="status"><i></i>{tr('正在使用')} {model.LAN?tr('同 WLAN'):tr('WLAN 直连')} · {model.LAN&&!model.LANWaiting&&!model.LANFailed?model.LAN:current}</div>
+   <div class="active-method" class:offline={!model.LAN && (model.Invisible||radio?.advertising_ready===false)} role="status"><i></i>{tr('正在使用')} {model.LAN?tr('同 WLAN'):tr('WLAN 直连')} · {model.LAN&&!model.LANWaiting&&!model.LANFailed?model.LAN:current}</div>
    {#key lanSelected}
    {#if lanSelected}
    <section class="group">
@@ -221,14 +221,15 @@
      <option value="auto">{tr('自动选择（含增强）')}</option>
      {#each detected as id}<option value={id}>{labels[id]}</option>{/each}
      <option value="winrt-compat">{tr('Windows 兼容（实验）')}</option>
-     <option value="winrt-compact">{tr('精简广播（实验）')}</option>
+     <option value="winrt-compact">{tr('精简广播')}</option>
      <option value="winrt">{tr('Windows 标准')}</option>
     </select>
    </div>
    <p>{model?.Invisible?tr('请先切回所有人可发现，再更改广播方式。'):hints[selection]}</p>
    <div class="line"><small>{tr('蓝牙查找')} · {scans[radio?.scan_status]||radio?.scan_status||tr('未就绪')}</small><button class="primary" disabled={busy||sending||model?.Invisible||!selection||(conflict&&detected.includes(selection))} onclick={()=>configure(selection)}>{selection===model?.Preference?tr('重新启用'):tr('应用')}</button></div>
    {#if radio?.gatt_error}<p class="warning">{radio.gatt_error}</p>{/if}
-   {#if radio?.discovery_note}<p>{tr('发现方式已调整，详见诊断信息。')}</p>{/if}
+   {#if radio?.gatt_reduced}<p>{tr('已减少接收服务的附加数据，主广播仍在运行。')}</p>{/if}
+   {#if radio?.discovery_note}<p>{tr('详见下方广播诊断信息。')}</p>{/if}
    {#if radio?.gatt_status==='StartedWithoutAllAdvertisementData'}<p class="warning">{tr('系统未能广播全部数据，手机可能无法识别电脑。')}</p>{/if}
    {#if mode==='winrt-compat'&&!Object.values(radio?.supplemental??{}).some(status=>status.startsWith('Started('))}
     <p class="warning">{tr('未启动附加广播，当前仅使用基础广播和局域网发现。')}</p>

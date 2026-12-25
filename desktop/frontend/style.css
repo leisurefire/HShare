@@ -57,7 +57,7 @@ small{font-size:12px;color:var(--muted)}
 }
 aside,main,.editor,.modal,.panel,.compose{display:flex;flex-direction:column;min-height:0;min-width:0}
 aside{padding:0 16px 16px;gap:10px}
-.brand,.local,.label,.device,.settings,.attention,header,nav,.row,.filebar,.actions,.empty,.task,.line,.choice,footer,.toast,.name-preview,.history-title,h1{display:flex;align-items:center;gap:10px}
+.brand,.local,.label,.device,.settings,.attention,header,nav,.row,.filebar,.actions,.empty,.task,.line,.choice,footer,.toast,.name-preview,.activity-title,h1{display:flex;align-items:center;gap:10px}
 
 
 header{grid-column:1/-1;padding:0 24px;position:relative}
@@ -99,7 +99,7 @@ nav button.on{color:var(--text);font-weight:600}
 .local .online{background:#19ad74}
 .label{margin-top:6px;padding-left:4px;gap:8px}
 .label button{margin-left:auto;color:var(--muted)}
-.devices,.list,.history,.panelbody,.message,.adapters{overflow:auto;scrollbar-width:thin;scrollbar-color:var(--border) transparent}
+.devices,.list,.active-tasks,.panelbody,.message,.adapters{overflow:auto;scrollbar-width:thin;scrollbar-color:var(--border) transparent}
 .devices{flex:1;display:flex;flex-direction:column}
 .devices>*{flex:none}
 .device,.attention{width:100%;text-align:left;justify-content:flex-start;padding:10px 12px;gap:12px;border-radius:8px;white-space:normal}
@@ -124,9 +124,17 @@ nav button.on{color:var(--text);font-weight:600}
 .search b{display:block;color:var(--text);margin:17px 0 6px}
 .search p{margin:auto;max-width:225px;font-size:13px;line-height:1.55;text-wrap:balance}
 main{padding:0 18px 16px 2px}
-.compose,.history{background:var(--card);border:1px solid var(--edge);border-radius:9px;box-shadow:inset 0 1px var(--highlight),0 1px 3px var(--shadow)}
+.compose,.active-tasks{background:var(--card);border:1px solid var(--edge);border-radius:9px;box-shadow:inset 0 1px var(--highlight),0 1px 3px var(--shadow)}
 .compose{flex:none}
-.history-title,.choice,.line{justify-content:space-between}
+.compose.expanded{flex:1}
+.expanded .editor{height:auto;flex:1}
+.activity-title .folder{margin-left:auto}
+.offer-body{overflow:auto;min-height:0;scrollbar-width:thin}
+.media-preview{width:100%;height:clamp(95px,23vh,220px);object-fit:contain;margin:15px 0 3px;background:var(--well);border-radius:8px}
+.offer-size{display:block;flex:none;margin-top:8px;font-size:13px;font-weight:500;color:var(--muted)}
+.row .file-preview{width:32px;height:32px;object-fit:cover;border-radius:5px}
+.modal footer{flex-shrink:0}
+.activity-title,.choice,.line{justify-content:space-between}
 .folder{font-size:13px;padding:4px 8px}
 .editor{position:relative;height:clamp(205px,44vh,480px);flex-shrink:0;border-radius:8px 8px 0 0;overflow:hidden}
 .drop,.list,.filebar,textarea{background:var(--surface);border:0;border-radius:0}
@@ -163,8 +171,8 @@ textarea{width:100%;height:100%;resize:none;padding:18px;user-select:text;line-h
 .target{flex:1;font-size:13px;color:var(--muted)}
 .target b{color:var(--text)}
 h2{font-size:16px;margin:0}
-.history-title{padding:15px 0 8px 4px}
-.history{min-height:0;flex:1;padding:0 12px}
+.activity-title{padding:15px 0 8px 4px}
+.active-tasks{min-height:0;flex:1;padding:0 12px}
 .task,.empty{padding:12px 6px;gap:12px}
 .empty{justify-content:center;color:var(--muted);height:100%;font-size:13px}
 .empty svg{color:var(--accent)}
@@ -179,7 +187,6 @@ progress::-webkit-progress-value{border-radius:6px;background:var(--accent) line
 .transferring .badge svg{animation:transfer 1.3s ease-in-out infinite}
 .transferring .received svg{animation-direction:reverse}
 .task-state{display:flex;align-items:center;gap:4px}
-.task-state.ok svg{animation:finish .38s ease-out;border-radius:50%}
 .spinner{width:15px;height:15px;border:2px solid var(--dash);border-top-color:var(--accent);border-radius:50%;animation:rotate .85s linear infinite}
 .sending .actions .primary{opacity:1;color:var(--accent);background:var(--well)}
 .task,.row.arriving,.group,.feedback,.profile,.warning{animation:arrive .26s var(--ease)}
@@ -195,13 +202,12 @@ progress::-webkit-progress-value{border-radius:6px;background:var(--accent) line
 @keyframes pop{from{opacity:0;scale:.67}}
 @keyframes open{from{opacity:0;transform:translateY(8px) scale(.965)}}
 @keyframes scan{from{opacity:.48;transform:scale(.54)}to{opacity:0;transform:scale(1.18)}}
-@keyframes finish{50%{transform:scale(1.15);box-shadow:0 0 0 5px var(--well)}}
 @keyframes transfer{0%,100%{transform:translateY(0)}40%{transform:translateY(-3px)}55%{opacity:.4}70%{transform:translateY(3px)}}
 
 .ok{color:var(--green)}.bad{color:var(--error)}
 .veil{z-index:5;position:fixed;inset:0;display:grid;place-items:center;background:linear-gradient(transparent 36px,#0005 64px)}
 .modal{background:var(--surface);border:1px solid var(--edge);max-height:calc(100vh - 130px);width:min(450px,92vw);padding:25px 26px 0;border-radius:10px;box-shadow:0 16px 42px #0003;overflow-wrap:anywhere}
-.modal h2{font-size:20px;max-height:24vh;overflow:auto}
+.modal h2{flex:none;font-size:20px;line-height:1.42;max-height:23vh;overflow:auto;word-break:keep-all;text-wrap:balance}
 .modal p,.panel p{margin:8px 0;line-height:1.65;color:var(--muted)}
 .message{white-space:pre-wrap;user-select:text;max-height:40vh}
 footer{border-top:1px solid var(--edge);padding:16px 0;justify-content:flex-end}
@@ -222,6 +228,7 @@ footer button{min-width:96px}
 .radio-dot{transition:border .16s var(--ease);width:17px;height:17px;border-radius:50%;border:1px solid var(--muted);flex:none}
 .chosen-method .radio-dot{border:5px solid var(--accent);background:var(--ink)}
 .active-method{color:var(--muted);margin:12px 4px 16px;overflow-wrap:anywhere}
+.active-method.offline i{background:var(--muted)}
 .active-method i{display:inline-block;width:7px;height:7px;background:var(--accent);border-radius:50%;margin-right:6px}
 @media(max-width:510px){
  .panel{padding:0 14px}
@@ -254,7 +261,7 @@ option{background:var(--surface)}
 .reason,.diagnosis{overflow-wrap:anywhere;line-height:1.7;user-select:text;font-size:12px;margin:8px 0}
 details{border-top:1px solid var(--edge);padding:12px 0}
 summary{cursor:pointer;font-size:14px}
-.toast{z-index:6;position:fixed;bottom:18px;left:50%;transform:translateX(-50%);max-width:88vw;background:var(--flyout);backdrop-filter:blur(20px);padding:8px 12px 8px 19px;box-shadow:0 5px 20px #0002;border:1px solid var(--border);border-radius:12px;overflow-wrap:anywhere;user-select:text}
+.toast{max-height:40vh;overflow:auto;z-index:6;position:fixed;bottom:18px;left:50%;transform:translateX(-50%);max-width:88vw;background:var(--flyout);backdrop-filter:blur(20px);padding:8px 12px 8px 19px;box-shadow:0 5px 20px #0002;border:1px solid var(--border);border-radius:12px;overflow-wrap:anywhere;user-select:text}
 .profile label{display:block;font-weight:600;margin:14px 0 6px}
 .profile input{width:100%;min-width:0;background:var(--control);border:1px solid var(--border);padding:8px 10px;border-radius:6px;user-select:text}
 .name-preview{padding:13px 14px;background:var(--drop);border-radius:12px}
@@ -284,7 +291,7 @@ h1 svg{color:var(--accent)}
  .panel footer{padding-block:10px}
  .actions{padding:10px 14px}
  .drop{gap:6px}
- .history-title{padding:9px 0 5px 4px}
+ .activity-title{padding:9px 0 5px 4px}
  aside{gap:6px}
  .local,.settings,.method{padding:8px 10px;min-height:58px}
  .drop strong{font-size:17px}

@@ -130,7 +130,7 @@ impl Desktop {
         let c = self.core.config();
         let p = self.profile.lock().unwrap().clone();
         let radio = self.core.radio_info();
-        let requests:Vec<_>=self.core.pending().iter().map(|r|json!({"ID":r["id"],"Peer":r["peer"],"Kind":r["kind"],"Files":r["files"],"Size":r["size"]})).collect();
+        let requests:Vec<_>=self.core.pending().iter().map(|r|json!({"ID":r["id"],"Peer":r["peer"],"Kind":r["kind"],"Files":r["files"],"Size":r["size"],"Summary":hshare::summary(r,english()),"Thumbnail":r["thumbnail"]})).collect();
         let files:Vec<_>=self.selection.lock().unwrap().iter().map(|item|json!({"ID":item.id,"Name":item.file.name,"Size":item.file.size,"Directory":item.directory})).collect();
         let state = json!({"Alias":p.alias,"ShareNickname":p.share_nickname,"Name":p.device,"Folder":p.folder,
             "AlwaysAllow":c["auto_accept"],"RespectFullscreen":self.respect.load(Ordering::Acquire),"Invisible":c["hidden"],
@@ -217,6 +217,17 @@ impl Desktop {
         };
         match name {
             "Snapshot" => return Ok(self.snapshot()),
+            "Thumbnail" => {
+                let id = args.first().and_then(Value::as_u64);
+                let file = self
+                    .selection
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|item| Some(item.id) == id && !item.directory)
+                    .map(|item| item.file.clone());
+                return Ok(json!(file.as_ref().and_then(hshare_transfer::thumbnail)));
+            }
             "LANNetworks" => return Ok(json!(hshare_common::networks())),
             "Decide" => self.core.decide(arg(0), toggle(1)?)?,
             "ClearIssue" => self.core.clear("Issue"),
@@ -285,7 +296,10 @@ impl Desktop {
                         let text =
                             toggle(1)?.then(|| args.get(2).and_then(Value::as_str).unwrap_or(""));
                         let selection = self.selection.lock().unwrap().clone();
-                        self.core.send(arg(0), &selection, text)?;
+                        if let Err(reason) = self.core.send(arg(0), &selection, text) {
+                            self.core.event("transfer_error", json!(reason));
+                            return Ok(json!(false));
+                        }
                         if text.is_none() {
                             self.selection
                                 .lock()
@@ -335,7 +349,9 @@ impl Desktop {
                             return Err(tr("不支持的发现模式", "Unsupported discovery mode").into());
                         }
                         let conflict = self.inspect();
-                        if conflict && MODES[4..].contains(&mode) {
+                        if conflict
+                            && !matches!(mode, "auto" | "winrt" | "winrt-compat" | "winrt-compact")
+                        {
                             return Err(tr(
                                 "请先退出相关分享服务，再重新检测",
                                 "Close other sharing services and check again.",
@@ -369,7 +385,9 @@ async fn desktop(window: WebviewWindow, name: String, args: Vec<Value>) -> Resul
     tauri::async_runtime::spawn_blocking(move || {
         let result = state.call(&window, &name, args);
         if let Err(reason) = &result {
-            state.core.event("error", json!(reason))
+            if name != "SetDiscovery" {
+                state.core.event("error", json!(reason))
+            }
         }
         state.core.mark();
         result
@@ -538,6 +556,7 @@ fn tray(app: &AppHandle) -> tauri::Result<tauri::menu::MenuItem<tauri::Wry>> {
 }
 fn updates(app: AppHandle, d: Arc<Desktop>, line: tauri::menu::MenuItem<tauri::Wry>) {
     let mut alerts = alerts::Alerts::default();
+    let failures = d.core.listen_for_failures();
     let mut last = String::new();
     let mut message_sequence = 0;
     while !d.quit.load(Ordering::Acquire) {
@@ -546,6 +565,9 @@ fn updates(app: AppHandle, d: Arc<Desktop>, line: tauri::menu::MenuItem<tauri::W
             continue;
         }
         alerts.sync(&app, &d);
+        for reason in failures.try_iter() {
+            alerts.failure(&app, &d, &reason);
+        }
         let m = d.snapshot();
         let sequence = m["MessageSequence"].as_u64().unwrap_or_default();
         if sequence != message_sequence {
@@ -643,6 +665,7 @@ fn test_webview() {
                         try{
                             const m=await call('Snapshot');
                             if(!m.Name||!m.Ready||m.AlwaysAllow||m.Invisible||!m.RespectFullscreen||m.Requests.length)throw Error('Invalid snapshot');
+                            if(document.body.dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,cancelable:true})))throw Error('Context menu');
                             if(document.querySelector('.detail b').innerText!==m.Name)throw Error('Name mismatch');
                             if(m.Peers.length!==1||document.querySelectorAll('.device').length!==1||document.body.innerText.includes('Background phone'))throw Error('Unexpected discovery row');
                             document.querySelector('.modes button:last-child').click();

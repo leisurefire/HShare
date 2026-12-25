@@ -7,7 +7,7 @@ use std::{
         Arc,
     },
 };
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 use windows::{
     core::{IInspectable, Interface, HSTRING},
     Data::Xml::Dom::XmlDocument,
@@ -34,9 +34,14 @@ impl Offer {
 pub struct Alerts {
     offers: HashMap<String, Offer>,
     notifier: Option<ToastNotifier>,
+    last_failure: Option<(u64, std::time::Instant)>,
 }
+use hshare::summary;
 fn xml_name(name: &str) -> String {
-    let text:String=name.chars().filter(|c|!c.is_control()&&!matches!(c,'\u{200b}'..='\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2060}'..='\u{206f}')).take(36).collect();
+    xml_text(name, 36)
+}
+fn xml_text(name: &str, limit: usize) -> String {
+    let text:String=name.chars().filter(|c|!c.is_control()&&!matches!(c,'\u{200b}'..='\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2060}'..='\u{206f}')).take(limit).collect();
     let name = if text.trim().is_empty() {
         tr("附近设备", "Nearby device")
     } else {
@@ -46,12 +51,7 @@ fn xml_name(name: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
 }
-fn notify(
-    app: &AppHandle,
-    req: &Value,
-    active: Arc<AtomicBool>,
-    notifier: &mut Option<ToastNotifier>,
-) -> windows::core::Result<ToastNotification> {
+fn notifier_for(notifier: &mut Option<ToastNotifier>) -> windows::core::Result<&ToastNotifier> {
     if notifier.is_none() {
         let reg = windows_registry::CURRENT_USER
             .create(format!(r"Software\Classes\AppUserModelId\{APP_ID}"))?;
@@ -60,17 +60,71 @@ fn notify(
             &HSTRING::from(APP_ID),
         )?);
     }
-    let title = xml_name(s(req, "peer"));
-    let body = if req["kind"] == "text" {
-        tr("请求发送文字", "Wants to send text").to_owned()
-    } else {
-        format!(
-            "{} · {} {}",
-            tr("请求发送文件", "Wants to send files"),
-            req["size"],
-            tr("字节", "bytes")
+    Ok(notifier.as_ref().unwrap())
+}
+
+fn failure_reason(reason: &str) -> String {
+    let lower = reason.to_ascii_lowercase();
+    let has = |a: &str| lower.contains(a);
+    if has("previewok=false") {
+        tr(
+            "手机在确认预览前拒绝了请求，可能没有显示弹窗。",
+            "The phone declined before confirming the preview.",
         )
+    } else if has("previewok=true") && has("reject") {
+        tr(
+            "手机已确认预览，但未同意接收。",
+            "The phone confirmed the preview but did not accept.",
+        )
+    } else if has("declined") || has("rejected") {
+        tr("对方未同意接收。", "The recipient declined the transfer.")
+    } else if has("insufficient storage")
+        || has("not enough space")
+        || has("notenoughspace")
+        || has("os error 112")
+    {
+        tr(
+            "接收端存储空间不足。",
+            "The receiver has insufficient space.",
+        )
+    } else if has("timed out") || has("timeout") || has("os error 10060") {
+        tr(
+            "等待设备响应超时，请检查连接后重试。",
+            "The device timed out. Check the connection and retry.",
+        )
+    } else if has("connection closed") || has("disconnected") || has("os error 10054") {
+        tr("设备连接已中断。", "The device disconnected.")
+    } else if has("os error 5)") {
+        tr(
+            "文件访问被拒绝，请检查文件和目录权限。",
+            "Access denied. Check file and folder permissions.",
+        )
+    } else if has("cancel") {
+        tr("对方已取消传输。", "The peer cancelled the transfer.")
+    } else {
+        return reason.to_owned();
+    }
+    .into()
+}
+
+fn notify(
+    app: &AppHandle,
+    req: &Value,
+    active: Arc<AtomicBool>,
+    notifier: &mut Option<ToastNotifier>,
+) -> windows::core::Result<ToastNotification> {
+    let notifier = notifier_for(notifier)?;
+    let title = xml_name(s(req, "peer"));
+    let summary = summary(req, crate::english());
+    let size = req["size"].as_u64().unwrap_or_default();
+    let mut body = if crate::english() {
+        format!("Wants to share {summary}")
+    } else {
+        format!("想给您分享{summary}")
     };
+    if size > 0 {
+        body.push_str(&format!(" · {} {}", size, tr("字节", "bytes")));
+    }
     let warning = tr(
         "仅接收你正在等待的内容。",
         "Only accept content you expect.",
@@ -110,10 +164,56 @@ fn notify(
             Ok(())
         },
     ))?;
-    notifier.as_ref().unwrap().Show(&toast)?;
+    notifier.Show(&toast)?;
     Ok(toast)
 }
 impl Alerts {
+    pub fn failure(&mut self, app: &AppHandle, d: &Desktop, reason: &str) {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let reason = failure_reason(reason);
+        let mut hasher = DefaultHasher::new();
+        reason.hash(&mut hasher);
+        let token = hasher.finish();
+        // The command and data workers can report the same failure.
+        if self
+            .last_failure
+            .is_some_and(|(key, at)| key == token && at.elapsed().as_secs() < 2)
+        {
+            return;
+        }
+        self.last_failure = Some((token, std::time::Instant::now()));
+        let title = tr("传输失败", "Transfer failed");
+        if d.hidden.load(Ordering::Acquire)
+            || app
+                .get_webview_window("main")
+                .is_some_and(|w| !w.is_focused().unwrap_or(true))
+        {
+            let shown = (|| -> windows::core::Result<()> {
+                let doc = XmlDocument::new()?;
+                let detail = xml_text(&reason, 180);
+                doc.LoadXml(&HSTRING::from(format!(r#"<toast duration="short"><visual><binding template="ToastGeneric"><text>{title}</text><text>{detail}</text></binding></visual></toast>"#)))?;
+                let toast = ToastNotification::CreateToastNotification(&doc)?;
+                let expires = std::time::SystemTime::now() + std::time::Duration::from_secs(20);
+                use windows::Foundation::{DateTime, IReference, PropertyValue};
+                let ticks = expires
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+                    / 100;
+                let expiry = PropertyValue::CreateDateTime(DateTime {
+                    UniversalTime: ticks as i64 + 116444736000000000,
+                })?
+                .cast::<IReference<DateTime>>()?;
+                toast.SetExpirationTime(&expiry)?;
+                notifier_for(&mut self.notifier)?.Show(&toast)
+            })();
+            if shown.is_ok() {
+                return;
+            }
+        }
+        let _ = app.emit("transfer-failed", format!("{title} · {reason}"));
+    }
+
     pub fn sync(&mut self, app: &AppHandle, d: &Desktop) {
         let requests = d.core.pending();
         let opened = d.opened.swap(false, Ordering::AcqRel);
@@ -217,6 +317,8 @@ fn activity(m: &Value) -> String {
         )
     } else if m["Invisible"] == true {
         tr("不可发现", "Hidden")
+    } else if radio["advertising_ready"] == false {
+        tr("广播未启动", "Advertising inactive")
     } else if radio["scan_status"] == "Retrying" {
         tr("蓝牙扫描恢复中", "Restarting Bluetooth scan")
     } else if m["Bluetooth"] != true {
@@ -257,6 +359,24 @@ mod tests {
                 label + super::tr(" · 始终允许接收", " · Auto-accept on")
             );
         }
+    }
+    #[test]
+    fn incoming_description_matches_the_whole_selection() {
+        for (images, videos, audio, expected) in [
+            (3, 0, 0, "3 张图片"),
+            (0, 3, 0, "3 个视频"),
+            (2, 1, 0, "2 张图片、1 个视频"),
+            (0, 0, 3, "3 个音频"),
+            (2, 0, 0, "3 个文件"),
+            (4, 0, 0, "3 个文件"),
+        ] {
+            let req = serde_json::json!({"count":3,"media":{"images":images,"videos":videos,"audio":audio}});
+            assert_eq!(super::summary(&req, false), expected);
+        }
+        assert_eq!(
+            super::summary(&serde_json::json!({"count":1,"media":{"videos":1}}), true),
+            "1 video"
+        );
     }
     #[test]
     fn untrusted_device_name() {

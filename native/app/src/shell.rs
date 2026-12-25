@@ -192,6 +192,7 @@ unsafe extern "system" fn caption(
                 drop(Box::from_raw(data as *mut tauri::WebviewWindow));
             }
         }
+        WM_CONTEXTMENU | WM_NCRBUTTONDOWN | WM_NCRBUTTONUP | WM_NCRBUTTONDBLCLK => return 0,
         WM_NCCALCSIZE if wp != 0 && lp != 0 => {
             // Keep the system's side and bottom frame. Recover just the caption,
             // preserving the extra top border when maximized.
