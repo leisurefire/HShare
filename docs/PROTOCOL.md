@@ -202,6 +202,8 @@ The following observations come from static inspection of the Windows components
 | HONOR TrustCircle `Dtcp.dll` · `BD723EC37BAB681F` | `OnMsgRecvConfirm` at `0x966C0`, `GetDfilePort` at `0xAB0E0`, `HandleCmd` at `0xB2EC0` | The conditional port announcement combines `commonCmd`, `#`, `dfilePort`, `:` and a decimal port before confirmation. |
 | HONOR PC Manager `Dtcp.dll` · `931C707A946D2BE0` | Confirmation at `0x94750`, port parsing at `0xA2500` | Matches the TrustCircle field separators and order. |
 | HONOR TrustCircle, same image | `CheckPeerProtocolVersion` at `0xD0240`, batch handler at `0x85EE0`, sender handlers at `0xB42C0`, `0xB4780`, `0xB4AF0` and `0xB50A0` | Extended version fields, distinct batch and final handling, finish, cancellation and refusal acknowledgements. |
+| HONOR TrustCircle, same image | Base file preview at 0x32630 / 0x327B0, media preview at 0x3E510 / 0x3ECE0 | File count precedes a single thumbnail buffer. Media extension data depends on negotiated version 400 or higher. |
+| HONOR TrustCircle, same image | Share factory at 0x548E0, preview dispatch at 0x33510, text preview at 0x40130 / 0x40290 | Share type 5 with preview type 3 adds one string after the common preview fields. |
 | Huawei PC Manager 14 `SynergyService.dll` · `645B54FF19CE7477` | Version literals 600 and 800, `dfileCreateSocketServerPortReq`, `Negotiate#`, `DfilePercent`, and cancellation handlers | Rust accepts these version numbers and the alternate socket request. Full negotiation, split previews and the timing of each device generation still need device traces. |
 
 When a peer requests a native DFTP socket, the receiver sends `dftpCreateNativeSocketResponseNone` unless a registered handler accepts the request. The desktop uses the default response. A peer that supports fallback can continue over DFile. Recognizing DFTP control messages does not provide a native DFTP data channel.
@@ -213,20 +215,22 @@ All strings are length-prefixed `[u16 BE len][UTF-8 bytes]`; blobs are `[u32 BE 
 ```text
 str16   sessionID        (e.g. "-1598799793")
 u64     totalSize
-u32     shareInfoType    (6 = file)
-u32     previewType      (1 = MediaPreviewInfo, 2 = FilePreviewInfo)
+u32     shareInfoType    (5 = text, 6 = file, 7 = extended file)
+u32     previewType      (1 = MediaPreviewInfo, 2 = FilePreviewInfo, 3 = TextPreviewInfo)
 str16   senderName
 str16   infoLabel        ("FileInfo")
 str16   content          ("{content:content}")
 str16   source           ("source")
+-- for native text (shareInfoType 5, previewType 3):
+   str16 textField
+   end
+-- for files and media:
 str16   previewName      (first filename)
 u64     previewSize      (totalSize repeated)
--- if previewType == 2 (FilePreviewInfo):
-   u32  totalFileCount
+u32     totalFileCount
 -- if previewType == 1 (MediaPreviewInfo):
-   u32  thumbCount
-   repeat thumbCount: blob thumbnailJPEG
-   blob extTLV           (repeated [u8 tag][u32 len=4][u32 val]: 1=imageNum, 2=videoNum, 3=apkNum)
+   blob thumbnailBuffer
+   if both versions >= 400: blob extTLV
 u32     fileCount
 repeat fileCount:
    str16 fileName
@@ -235,6 +239,8 @@ repeat fileCount:
    u64   fileSize
    str16 mimeType        ("image/*", "video/*", "notMedia")
 ```
+
+HShare accepts positive and negative decimal session IDs and checks that the preview echoes the issued ID. For text, HShare prefers the extra string and falls back to the base content if empty. This interpretation and the text finish exchange need device confirmation. The application receives the message only after acceptance. Outbound text still uses an in-memory file. Extended file fields beyond the common list remain unverified.
 
 After receiving the preview, the receiver writes a 4-byte length-prefixed optional avatar image (`0x00000000` for none).
 
@@ -257,6 +263,8 @@ bytes 6-7  payloadLen byte length following the 8-byte header
 ```
 
 Maximum UDP payload is **1472 bytes** (`8` header + `6` data sub-header + **1458 bytes** file data per block). A smaller SETTING response reduces the data stride for normal blocks, tail probes and retransmissions. The Rust sender enforces a local minimum of 512 bytes for a nonzero MTU. This bound is an implementation choice.
+
+The Rust sender groups up to 10,000 preview entries into batches that each fit a single FILE_HEADER datagram at the negotiated MTU. It counts UTF-8 bytes and rejects a name that cannot fit on its own before transmitting any list. Each batch gets a fresh transfer ID and restarts file IDs at 1. DfileBatchFinishOk separates batches under one confirmation. DfileFinishOk ends the transfer. The OEM sender callback at 0xBFA50 and receiver handler at 0x85EE0 distinguish these messages. The batching threshold and ID allocation are local choices pending phone traces.
 
 ### 7.2 Control & Data Payloads
 
