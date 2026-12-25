@@ -61,6 +61,7 @@ type DeviceInfo struct {
 	Transport   string `json:"transport,omitempty"` // "ble", "lan", "coap", "ble+lan"
 
 	IP       string    `json:"ip,omitempty"` // filled in by receiver
+	LANSeen  time.Time `json:"-"`
 	BLESeen  time.Time `json:"-"`
 	LastSeen time.Time `json:"-"`
 }
@@ -149,6 +150,7 @@ func mergeDeviceFields(dst *DeviceInfo, old DeviceInfo) {
 	}
 	if dst.IP == "" {
 		dst.IP = old.IP
+		dst.LANSeen = old.LANSeen
 	}
 	if dst.Port == 0 {
 		dst.Port = old.Port
@@ -204,6 +206,9 @@ func (t *DeviceTable) Upsert(d DeviceInfo) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	d.LastSeen = time.Now()
+	if d.IP != "" {
+		d.LANSeen = d.LastSeen
+	}
 	if d.BLEAddr != "" {
 		d.BLESeen = d.LastSeen
 	}
@@ -214,8 +219,8 @@ func (t *DeviceTable) Upsert(d DeviceInfo) bool {
 	existed := false
 	gainedName := false
 
-	if old, ok := t.devices[key]; ok {
-		if old.expireBLE(t.TTL) {
+	if old, ok := t.devices[key]; ok && !conflictingHash(d, old) {
+		if old.expireRoutes(t.TTL) {
 			gainedName = true
 		}
 		existed = true
@@ -225,19 +230,16 @@ func (t *DeviceTable) Upsert(d DeviceInfo) bool {
 		mergeDeviceFields(&d, old)
 	}
 
-	// Cross-layer merge: match existing entries by same UDID, same IP+name,
-	// or same Nickname when merging BLE <-> CoAP/LAN records for one phone.
+	// A display name alone must never attach a LAN endpoint to a BLE peer.
 	for k, old := range t.devices {
 		if k == key {
 			continue
 		}
-		if d.UDID != "" && old.UDID != "" && !strings.EqualFold(d.UDID, old.UDID) {
+		if d.UDID != "" && old.UDID != "" && !strings.EqualFold(d.UDID, old.UDID) ||
+			conflictingHash(d, old) {
 			continue
 		}
 		sameIPName := d.IP != "" && old.IP == d.IP && d.Nickname != "" && (old.Nickname == d.Nickname || old.BtName == d.Nickname)
-		sameBLEName := d.Nickname != "" && d.Nickname != d.BLESummary &&
-			old.Nickname != "" && nameMatchesOrTrunc(old.Nickname, d.Nickname) &&
-			((d.BLEAddr != "" && old.BLEAddr == "") || (d.BLEAddr == "" && old.BLEAddr != ""))
 		sameBLESum := d.BLESummary != "" && old.BLESummary != "" && strings.EqualFold(d.BLESummary, old.BLESummary)
 		sameBLEAddr := d.BLEAddr != "" && old.BLEAddr != "" && strings.EqualFold(d.BLEAddr, old.BLEAddr)
 		sameDevHash := d.DeviceHash != "" && old.DeviceHash != "" && strings.EqualFold(d.DeviceHash, old.DeviceHash)
@@ -255,8 +257,8 @@ func (t *DeviceTable) Upsert(d DeviceInfo) bool {
 			}
 			continue
 		}
-		if sameIPName || sameBLEName || sameBLESum || sameBLEAddr || sameDevHash {
-			if old.expireBLE(t.TTL) {
+		if sameIPName || sameBLESum || sameBLEAddr || sameDevHash {
+			if old.expireRoutes(t.TTL) {
 				gainedName = true
 			}
 			if old.BLEAddr == "" && d.BLEAddr != "" || old.UDID == "" && d.UDID != "" {
@@ -276,27 +278,6 @@ func (t *DeviceTable) Upsert(d DeviceInfo) bool {
 	return !existed || gainedName
 }
 
-// nameMatchesOrTrunc matches exact names or BLE 24-byte "..." truncated nicknames
-// (e.g. "ExampleUser的Mate 60..." vs "ExampleUser的Mate 60 Pro").
-func nameMatchesOrTrunc(a, b string) bool {
-	if strings.EqualFold(a, b) {
-		return true
-	}
-	if strings.HasSuffix(a, "...") && len(a) > 6 {
-		pref := strings.TrimSuffix(a, "...")
-		if strings.HasPrefix(strings.ToLower(b), strings.ToLower(pref)) {
-			return true
-		}
-	}
-	if strings.HasSuffix(b, "...") && len(b) > 6 {
-		pref := strings.TrimSuffix(b, "...")
-		if strings.HasPrefix(strings.ToLower(a), strings.ToLower(pref)) {
-			return true
-		}
-	}
-	return false
-}
-
 // Get looks a device up by its table key or by any of its identity strings
 // (UDID, summary, BLE summary, BLE address).
 func (t *DeviceTable) Get(id string) (DeviceInfo, bool) {
@@ -305,7 +286,7 @@ func (t *DeviceTable) Get(id string) (DeviceInfo, bool) {
 	for key, d := range t.devices {
 		if time.Since(d.LastSeen) > t.TTL {
 			delete(t.devices, key)
-		} else if d.expireBLE(t.TTL) {
+		} else if d.expireRoutes(t.TTL) {
 			t.devices[key] = d
 		}
 	}
@@ -342,7 +323,7 @@ func (t *DeviceTable) List() []DeviceInfo {
 			delete(t.devices, k)
 			continue
 		}
-		if d.expireBLE(t.TTL) {
+		if d.expireRoutes(t.TTL) {
 			t.devices[k] = d
 		}
 		out = append(out, d)
@@ -350,16 +331,27 @@ func (t *DeviceTable) List() []DeviceInfo {
 	return out
 }
 
-// Continuing LAN traffic must not keep a stale Bluetooth address alive.
-func (d *DeviceInfo) expireBLE(ttl time.Duration) bool {
-	if d.BLEAddr == "" || time.Since(d.BLESeen) <= ttl {
-		return false
+func conflictingHash(a, b DeviceInfo) bool {
+	return a.DeviceHash != "" && b.DeviceHash != "" && !strings.EqualFold(a.DeviceHash, b.DeviceHash)
+}
+
+// A beacon on one transport cannot refresh a stale address on the other.
+func (d *DeviceInfo) expireRoutes(ttl time.Duration) bool {
+	changed := false
+	if d.IP != "" && time.Since(d.LANSeen) > ttl {
+		d.IP = ""
+		d.Port, d.UDPPort, d.DTCPPort, d.DFilePort = 0, 0, 0, 0
+		d.Transport = "ble"
+		changed = true
 	}
-	d.BLEAddr = ""
-	d.BLEAddrType = ""
-	d.BLEPublish = false
-	d.Transport = "lan"
-	return true
+	if d.BLEAddr != "" && time.Since(d.BLESeen) > ttl {
+		d.BLEAddr = ""
+		d.BLEAddrType = ""
+		d.BLEPublish = false
+		d.Transport = "lan"
+		changed = true
+	}
+	return changed
 }
 
 // Sweep removes expired devices and returns those removed.

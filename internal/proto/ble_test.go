@@ -106,7 +106,7 @@ func TestBLEAdvVariantsAndNamePreservation(t *testing.T) {
 		t.Fatalf("EncodeBLEMfgAdvWithName(1) len=%d, want 18", len(gatt18))
 	}
 	// 7. BLEPublish=true address is preserved over subsequent Subscribe-only packet,
-	//    and CoAP + truncated BLE records merge cleanly via DeviceHash / "..." prefix.
+	//    and CoAP + truncated BLE records merge cleanly via DeviceHash.
 	tbl2 := NewDeviceTable(0)
 	tbl2.Upsert(DeviceInfo{
 		Summary: "123456789012345678", UDID: "FEDCBA98", Nickname: "ExampleUser的Mate 60 Pro",
@@ -180,9 +180,9 @@ func TestHuaweiShareMultiStackAdv(t *testing.T) {
 
 func TestBLEAddressExpiresWhileCoAPContinues(t *testing.T) {
 	table := NewDeviceTable(time.Minute)
-	lan := DeviceInfo{UDID: "a", Summary: "share", Nickname: "test", IP: "192.0.2.1"}
+	lan := DeviceInfo{UDID: "a", DeviceHash: "aa", Summary: "share", Nickname: "test", IP: "192.0.2.1"}
 	table.Upsert(lan)
-	table.Upsert(DeviceInfo{BLESummary: "000000000001", Summary: "000000000001", Nickname: "test", BLEAddr: "AA:BB:CC:DD:EE:01", BLEPublish: true})
+	table.Upsert(DeviceInfo{DeviceHash: "aa", BLESummary: "000000000001", Summary: "000000000001", Nickname: "test", BLEAddr: "AA:BB:CC:DD:EE:01", BLEPublish: true})
 	device := table.devices[lan.TableKey()]
 	if device.BLEAddr == "" {
 		t.Fatal("not merged")
@@ -224,5 +224,27 @@ func TestShareNameFields(t *testing.T) {
 		if names[3] == "" || names[3] == names[2] {
 			t.Fatal("missing or duplicated device name", names)
 		}
+	}
+}
+
+func TestBLECannotRefreshExpiredLANRoute(t *testing.T) {
+	table := NewDeviceTable(time.Minute)
+	peer := DeviceInfo{Summary: "device", BLESummary: "device", DeviceHash: "aa", BLEAddr: "11:22:33:44:55:66"}
+	lan := peer
+	lan.IP, lan.DTCPPort, lan.DFilePort = "192.0.2.1", 1111, 2222
+	table.Upsert(lan)
+	old := table.devices[peer.TableKey()]
+	old.LANSeen = time.Now().Add(-2 * time.Minute)
+	table.devices[peer.TableKey()] = old
+	table.Upsert(peer)
+	got, ok := table.Get(peer.TableKey())
+	if !ok || got.IP != "" || got.DTCPPort != 0 || got.DFilePort != 0 || got.BLEAddr != peer.BLEAddr {
+		t.Fatal(got)
+	}
+	table.Upsert(lan)
+	peer.DeviceHash = "bb"
+	table.Upsert(peer)
+	if got, _ := table.Get(peer.TableKey()); got.IP != "" {
+		t.Fatal("conflicting hash inherited a LAN endpoint")
 	}
 }
