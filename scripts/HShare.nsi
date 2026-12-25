@@ -16,6 +16,10 @@ SetCompressor /SOLID lzma
 ShowInstDetails show
 ShowUninstDetails show
 VIProductVersion "${VERSION}.0"
+VIAddVersionKey /LANG=1033 "ProductName" "HShare"
+VIAddVersionKey /LANG=1033 "FileDescription" "HShare Setup"
+VIAddVersionKey /LANG=1033 "FileVersion" "${VERSION}"
+VIAddVersionKey /LANG=1033 "LegalCopyright" "HShare contributors"
 VIAddVersionKey /LANG=2052 "ProductName" "HShare"
 VIAddVersionKey /LANG=2052 "FileDescription" "HShare 安装程序"
 VIAddVersionKey /LANG=2052 "FileVersion" "${VERSION}"
@@ -30,13 +34,41 @@ VIAddVersionKey /LANG=2052 "LegalCopyright" "HShare contributors"
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
+!insertmacro MUI_LANGUAGE "English"
 !insertmacro MUI_LANGUAGE "SimpChinese"
+
+LangString LockedFile ${LANG_ENGLISH} "Close HShare from the system tray and check file permissions. Cannot update or remove $1."
+LangString LockedFile ${LANG_SIMPCHINESE} "无法更新或移除 $1。请从托盘退出 HShare 并检查文件权限后重试。"
+LangString UpgradeFolder ${LANG_ENGLISH} "Upgrades use the existing folder $0. To change it, uninstall HShare in Windows Settings first."
+LangString UpgradeFolder ${LANG_SIMPCHINESE} "升级将使用现有安装目录：$0。若要更换位置，请先从 Windows 设置卸载旧版，再运行安装程序。"
+LangString EmptyFolder ${LANG_ENGLISH} "Choose a new or empty folder to avoid overwriting files."
+LangString EmptyFolder ${LANG_SIMPCHINESE} "请选择一个新目录或空目录，避免覆盖已有文件。"
+LangString WrongFolder ${LANG_ENGLISH} "This folder does not match the registered installation folder."
+LangString WrongFolder ${LANG_SIMPCHINESE} "当前目录与已登记的安装目录不符。"
+
+!macro DisplayLanguage
+  System::Call 'kernel32::GetUserDefaultUILanguage() i .r0'
+  IntOp $0 $0 & 0x3ff
+  StrCpy $LANGUAGE ${LANG_ENGLISH}
+  ${If} $0 == 4
+    StrCpy $LANGUAGE ${LANG_SIMPCHINESE}
+  ${EndIf}
+!macroend
+
+Function .onInit
+  !insertmacro DisplayLanguage
+FunctionEnd
+
+Function un.onInit
+  !insertmacro DisplayLanguage
+FunctionEnd
 
 !macro RequireWritableFile FILE
   ${If} ${FileExists} "$INSTDIR\${FILE}"
     System::Call 'kernel32::CreateFileW(w "$INSTDIR\${FILE}", i 0x40000000, i 7, p 0, i 3, i 0x00200000, p 0) p .r0'
     ${If} $0 == -1
-      MessageBox MB_ICONSTOP "无法更新或移除 ${FILE}。请从托盘退出 HShare 并检查文件权限后重试。" /SD IDOK
+      StrCpy $1 "${FILE}"
+      MessageBox MB_ICONSTOP "$(LockedFile)" /SD IDOK
       SetErrorLevel 1
       Abort
     ${EndIf}
@@ -48,7 +80,7 @@ Function CheckDirectory
   ReadRegStr $0 HKCU "${UNINSTALL_KEY}" "InstallLocation"
   ${If} $0 != ""
     ${If} $0 != $INSTDIR
-      MessageBox MB_ICONSTOP "升级将使用现有安装目录：$0。若要更换位置，请先从 Windows 设置卸载旧版，再运行安装程序。" /SD IDOK
+      MessageBox MB_ICONSTOP "$(UpgradeFolder)" /SD IDOK
       SetErrorLevel 1
       Abort
     ${EndIf}
@@ -59,7 +91,7 @@ Function CheckDirectory
     ${If} $1 != "."
     ${AndIf} $1 != ".."
       FindClose $0
-      MessageBox MB_ICONSTOP "请选择一个新目录或空目录，避免覆盖已有文件。" /SD IDOK
+      MessageBox MB_ICONSTOP "$(EmptyFolder)" /SD IDOK
       SetErrorLevel 1
       Abort
     ${EndIf}
@@ -99,7 +131,7 @@ Section "Uninstall"
   SetShellVarContext current
   ReadRegStr $0 HKCU "${UNINSTALL_KEY}" "InstallLocation"
   ${If} $0 != $INSTDIR
-    MessageBox MB_ICONSTOP "当前目录与已登记的安装目录不符。" /SD IDOK
+    MessageBox MB_ICONSTOP "$(WrongFolder)" /SD IDOK
     SetErrorLevel 1
     Abort
   ${EndIf}

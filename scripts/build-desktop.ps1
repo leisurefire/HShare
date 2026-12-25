@@ -1,7 +1,7 @@
 param([string]$OutDir, [string]$MakeNSIS)
 $ErrorActionPreference='Stop'
 $root=Split-Path -Parent $PSScriptRoot
-$version='0.1.12'
+$version=(Get-Content -LiteralPath "$root\desktop\frontend\package.json" -Raw | ConvertFrom-Json).version
 if (!$OutDir) { $OutDir=Join-Path $root "release\HShare-$version-windows-amd64" }
 if (!$MakeNSIS) {
  $MakeNSIS=(Get-Command makensis.exe -ErrorAction SilentlyContinue).Source
