@@ -1,5 +1,12 @@
 # HShare release notes
 
+## HShare desktop 0.2.2 (migration build)
+
+- DTCP recognizes negotiated DFile ports, versioned media previews and native incoming text. A recipient must accept before the app displays the text.
+- Long file lists share one confirmation and progress counter. Each DFile batch fits the negotiated packet size and handles retries independently.
+- Updated device discovery, folder transfers, Windows desktop controls, drag feedback and reduced motion support.
+- Loopback tests cover port changes, cancellation, batch boundaries, retransmission and completion. Physical Huawei and HONOR device testing is still needed. Native DFTP data transfer remains unsupported.
+
 ## HShare desktop 0.2.1 (migration build)
 
 - Wi-Fi Direct keeps background phone announcements out of the destination list until a usable route is present. Matching identities can still supply a name. Manual searches recheck old routes in both modes.

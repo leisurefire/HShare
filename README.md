@@ -35,7 +35,7 @@ See the [desktop guide in Chinese](docs/DESKTOP.md) and [tested configurations](
 
 ## Build on Windows
 
-The 0.2.1 codebase uses a Rust workspace, Tauri 2 and the Svelte UI. For the previous release, see the [0.1.15 sources and instructions](https://github.com/leisurefire/HShare/tree/v0.1.15).
+The 0.2.2 codebase uses a Rust workspace, Tauri 2 and the Svelte UI. For the previous release, see the [0.1.15 sources and instructions](https://github.com/leisurefire/HShare/tree/v0.1.15).
 
 The desktop build uses Rust with the x64 MSVC toolchain, Visual Studio C++ Build Tools, the Windows SDK, Node.js 24, pnpm 11.25.0 and NSIS 3. See the [build notes](docs/HuaweiShare-NOTICE.txt) for tested versions.
 
@@ -53,7 +53,7 @@ The portable folder and installer appear in `release\`. If NSIS is outside the s
 
 [GitHub Actions](https://github.com/leisurefire/HShare/actions/workflows/windows.yml) tests and builds Windows x64 packages on pushes and pull requests to `main` and on manual runs. The `windows-amd64` artifact is kept for 14 days.
 
-To publish, update the version in both `native/app/Cargo.toml` and `desktop/frontend/package.json`, refresh `native/Cargo.lock`, update [release notes](docs/RELEASE_NOTES.md), then push a matching tag such as `v0.2.1` on the tested commit. Only a tag push publishes the installer, portable ZIP, CLI ZIP and `SHA256SUMS` after all checks pass.
+To publish, update the version in both `native/app/Cargo.toml` and `desktop/frontend/package.json`, refresh `native/Cargo.lock`, update [release notes](docs/RELEASE_NOTES.md), then push a matching tag such as `v0.2.2` on the tested commit. Only a tag push publishes the installer, portable ZIP, CLI ZIP and `SHA256SUMS` after all checks pass.
 
 ### CLI and local web interface
 

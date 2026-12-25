@@ -1,6 +1,6 @@
-# HShare 0.2.1 桌面版
+# HShare 0.2.2 桌面版
 
-Windows x64 便携版解压后运行 HShare.exe，使用系统 WebView2。双击 HShare-0.2.1-windows-amd64-setup.exe 安装到当前用户。默认目录为 %LOCALAPPDATA%\Programs\HShare，首次安装可浏览选择空目录。升级沿用已登记的目录。若要更换位置，请先从 Windows 设置卸载旧版。切换版本前从托盘退出旧版。关闭主窗口会保留后台接收。
+Windows x64 便携版解压后运行 HShare.exe，使用系统 WebView2。双击 HShare-0.2.2-windows-amd64-setup.exe 安装到当前用户。默认目录为 %LOCALAPPDATA%\Programs\HShare，首次安装可浏览选择空目录。升级沿用已登记的目录。若要更换位置，请先从 Windows 设置卸载旧版。切换版本前从托盘退出旧版。关闭主窗口会保留后台接收。
 
 | 分享方式 | 适合的场景 | 连接方式 |
 | --- | --- | --- |
