@@ -1,9 +1,11 @@
 use serde_json::Value;
 use std::{path::PathBuf, sync::Arc};
 
+pub type EventSink = Arc<dyn Fn(&str, Value) + Send + Sync>;
+
 #[derive(Clone)]
 pub struct Host {
-    pub event: Arc<dyn Fn(&str, Value) + Send + Sync>,
+    pub event: EventSink,
     pub decide: Arc<dyn Fn(Value) -> bool + Send + Sync>,
     pub config: Arc<dyn Fn() -> Value + Send + Sync>,
     pub peers: Arc<dyn Fn() -> Vec<Value> + Send + Sync>,

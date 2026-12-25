@@ -206,7 +206,9 @@ impl Core {
     }
     fn resume_discovery(self: &Arc<Self>) -> Result<()> {
         let mut discovery = self.discovery.lock().unwrap();
-        if discovery.is_none() {
+        if let Some(pc) = discovery.as_mut() {
+            pc.resume_coap(self)
+        } else {
             *discovery = Some(discovery::Discovery::start(self).map_err(|e| e.to_string())?)
         }
         Ok(())
@@ -266,6 +268,10 @@ impl Core {
                         data.tasks.len()-1
                     });
                     let task = &mut data.tasks[pos];
+                    // A late datagram or cancellation cannot reopen a closed offer.
+                    if matches!(s(task, "state"), "done" | "rejected" | "canceled" | "error") {
+                        return;
+                    }
                     for (k, value) in v.as_object().unwrap() {
                         task[k] = value.clone()
                     }
@@ -579,5 +585,80 @@ impl Core {
         d.cfg["nickname"] = json!(nickname);
         d.cfg["folder"] = json!(folder);
         self.mark()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{net::TcpListener, thread};
+
+    fn node(name: &str, dir: &std::path::Path) -> Arc<Core> {
+        Core::new(
+            json!({"device":name,"nickname":name,"folder":dir,"type":3,"require_session":true,"english":true}),
+        )
+    }
+    #[test]
+    fn request_is_single_use_and_withdrawal_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = node("PC", dir.path());
+        let events = c.subscribe();
+        let host = c.host();
+        let ask = thread::spawn(move || {
+            (host.decide)(json!({"id":"first","kind":"text","peer":"phone"}))
+        });
+        assert_eq!(
+            events.recv_timeout(Duration::from_secs(3)).unwrap()["kind"],
+            "incoming"
+        );
+        c.event("task", json!({"id":"first","state":"canceled"}));
+        assert!(!ask.join().unwrap());
+        assert!(c.pending().is_empty());
+        assert!(c.decide("first", true).is_err());
+        c.event("task", json!({"id":"first","state":"running","done":3}));
+        assert_eq!(c.tasks()[0]["state"], "canceled");
+        c.allow(true);
+        assert!(!c.ask(json!({"id":"first"})));
+        assert!(c.ask(json!({"id":"second"})));
+        c.shutdown()
+    }
+    #[test]
+    fn companion_port_survives_late_share_beacon_and_text_reaches_recipient() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = node("Sender", dir.path());
+        let b = node("Receiver", dir.path());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        b.set("tcp", json!(listener.local_addr().unwrap().port()));
+        b.set("udp", json!(16777));
+        let mut peer = discovery::info(&b.config());
+        peer["ip"] = json!("127.0.0.1");
+        a.event("peer", peer);
+        a.event(
+            "peer",
+            json!({"nickname":"Receiver","summary":"synthetic","ip":"127.0.0.1","port":16778}),
+        );
+        let events = b.subscribe();
+        let host = b.host();
+        let worker = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            hshare_transfer::receive_legacy(stream, &host).unwrap()
+        });
+        let key = a.peers()[0]["Key"].as_str().unwrap().to_string();
+        let sender = thread::spawn(move || a.send(&key, &[], Some("互传测试")).unwrap());
+        loop {
+            let event = events.recv_timeout(Duration::from_secs(5)).unwrap();
+            if event["kind"] == "incoming" {
+                let id = s(&event["data"], "id");
+                assert_eq!(b.pending().len(), 1);
+                b.decide(id, true).unwrap();
+                assert!(b.decide(id, true).is_err());
+                break;
+            }
+        }
+        sender.join().unwrap();
+        worker.join().unwrap();
+        assert_eq!(b.status()["Message"], "互传测试");
+        assert!(b.pending().is_empty());
+        assert_eq!(b.tasks()[0]["state"], "done");
     }
 }

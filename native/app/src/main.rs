@@ -137,9 +137,9 @@ impl Desktop {
             "Preference":c["choice"],"Check":*self.check.lock().unwrap(),"Radio":radio,"Bluetooth":radio["enabled"]==true,
             "Ready":self.ready.load(Ordering::Acquire),"Failure":*self.failure.lock().unwrap(),"Mica":shell::mica(),
             "Peers":self.core.peers(),"Tasks":self.core.tasks(),"Files":files,"Requests":requests});
-        m.as_object_mut()
-            .unwrap()
-            .extend(state.as_object().unwrap().clone());
+        if let Value::Object(fields) = state {
+            m.as_object_mut().unwrap().extend(fields);
+        }
         m
     }
     fn add(&self, paths: &[PathBuf]) -> Result<()> {

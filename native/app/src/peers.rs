@@ -113,6 +113,16 @@ impl Peers {
             {
                 return true;
             }
+            // A share_discover packet has no control port or stable identity.
+            // Keep the verified companion endpoint for the legacy handshake.
+            if port(x, "udpPort") != 0
+                && port(&d, "udpPort") == 0
+                && (lan.is_none() || match_field(&d, x, "ip") == Some(true))
+            {
+                for k in ["summary", "port", "deviceType"] {
+                    d[k] = x[k].clone();
+                }
+            }
             if lan.is_none() {
                 lan = old.lan
             }
@@ -199,11 +209,13 @@ mod tests {
     #[test]
     fn identity_survives_companion_beacons() {
         let mut table = Peers::default();
-        table.update(json!({"ip":"127.0.0.1","nickname":"phone","udid":"abcd","summary":"one","dfilePort":55,"dtcpPort":56}));
+        table.update(json!({"ip":"127.0.0.1","nickname":"phone","udid":"abcd","summary":"one","dfilePort":55,"dtcpPort":56,"udpPort":57,"port":58}));
         table.update(json!({"ip":"127.0.0.1","nickname":"phone","summary":"two","port":16778}));
         let list = table.list();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0]["Key"], "udid:abcd");
+        assert_eq!(list[0]["summary"], "one");
+        assert_eq!(list[0]["port"], 58);
         assert!(real(&list[0]));
         assert!(direct(&json!({"nickname":"phone","summary":"another"}), &list).is_none());
         assert!(direct(&json!({"udid":"abcd"}), &list).is_some());

@@ -50,9 +50,8 @@ struct Active {
 impl Host {
     async fn receive(
         &self,
-        local: Ipv4Addr,
+        endpoints: (Ipv4Addr, Ipv4Addr),
         stream: TcpStream,
-        phone: Ipv4Addr,
         sender: String,
         id: &str,
         answer: oneshot::Receiver<bool>,
@@ -61,8 +60,8 @@ impl Host {
         let job = receive::Job {
             me: &self.me,
             name: &self.name,
-            local,
-            phone,
+            local: endpoints.0,
+            phone: endpoints.1,
             folder: &self.folder,
         };
         let ask = |count: usize, total: u64| async move {
@@ -320,7 +319,7 @@ pub async fn run(
                 fresh
             });
             replies.retain(|_,at:&mut Instant|now.duration_since(*at)<Duration::from_secs(3));
-            if (looking||visible) && (ticks<3 || ticks%4==0) {
+            if (looking||visible) && (ticks<3 || ticks.is_multiple_of(4)) {
                 let mut failed=false;
                 for link in &links {
                     let data=host.advert(link,looking);
@@ -353,7 +352,7 @@ pub async fn run(
             let (stop,rx)=oneshot::channel(); let (tx,answer)=oneshot::channel();
             active=Some(Active{id:id.clone(),stop,answer:Some(tx)});
             let host=host.clone();
-            transfers.spawn(async move{host.receive(net.address,stream,phone,sender,&id,answer,rx).await;});
+            transfers.spawn(async move{host.receive((net.address,phone),stream,sender,&id,answer,rx).await;});
         }
         packet=udp.recv_from(&mut buf)=>{
             let (n,src)=match packet {

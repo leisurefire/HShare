@@ -206,6 +206,7 @@ fn udp(port: u16) -> io::Result<UdpSocket> {
     Ok(sock.into())
 }
 pub struct Discovery {
+    coap: Option<Box<Discovery>>,
     stop: Arc<AtomicBool>,
     workers: Vec<thread::JoinHandle<()>>,
 }
@@ -218,22 +219,7 @@ impl Drop for Discovery {
     }
 }
 impl Discovery {
-    pub fn start(core: &Arc<Core>) -> io::Result<Self> {
-        let config = core.config();
-        let tcp = TcpListener::bind((Ipv4Addr::UNSPECIFIED, port(&config, "tcp")))?;
-        tcp.set_nonblocking(true)?;
-        let beacon = udp(port(&config, "udp"))?;
-        let mut inputs = vec![(beacon.try_clone()?, 0)];
-        if config["coap"] == true {
-            for p in [5684, 5700] {
-                inputs.push((udp(p)?, p))
-            }
-        }
-        {
-            let mut data = core.data.lock().unwrap();
-            data.cfg["tcp"] = json!(tcp.local_addr()?.port());
-            data.cfg["udp"] = json!(beacon.local_addr()?.port());
-        }
+    fn listeners(core: &Arc<Core>, inputs: Vec<(UdpSocket, u16)>) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let mut workers = Vec::new();
         for (listener, kind) in inputs {
@@ -263,6 +249,46 @@ impl Discovery {
                 }
             }));
         }
+
+        Self {
+            stop,
+            workers,
+            coap: None,
+        }
+    }
+    // Hand UDP 5684 to Same WLAN without closing existing PC connections.
+    pub fn pause_coap(&mut self, core: &Core) {
+        core.set("coap_active", json!(false));
+        self.coap.take();
+    }
+    pub fn resume_coap(&mut self, core: &Arc<Core>) {
+        if self.coap.is_none() && core.config()["coap"] == true {
+            match (udp(5684), udp(5700)) {
+                (Ok(device), Ok(share)) => {
+                    self.coap = Some(Box::new(Self::listeners(
+                        core,
+                        vec![(device, 5684), (share, 5700)],
+                    )));
+                    core.set("coap_active", json!(true));
+                }
+                (Err(e), _) | (_, Err(e)) => core.event("error", json!(format!("CoAP: {e}"))),
+            }
+        }
+    }
+    pub fn start(core: &Arc<Core>) -> io::Result<Self> {
+        let config = core.config();
+        let tcp = TcpListener::bind((Ipv4Addr::UNSPECIFIED, port(&config, "tcp")))?;
+        tcp.set_nonblocking(true)?;
+        let beacon = udp(port(&config, "udp"))?;
+        {
+            let mut data = core.data.lock().unwrap();
+            data.cfg["tcp"] = json!(tcp.local_addr()?.port());
+            data.cfg["udp"] = json!(beacon.local_addr()?.port());
+        }
+        let mut pc = Self::listeners(core, vec![(beacon.try_clone()?, 0)]);
+        pc.resume_coap(core);
+        let stop = pc.stop.clone();
+        let workers = &mut pc.workers;
         let host = core.host();
         let state = core.clone();
         let halt = stop.clone();
@@ -284,15 +310,13 @@ impl Discovery {
                 if tick % 10 == 0 || tick % 15 == 0 || state.rescan.swap(false, Ordering::AcqRel) {
                     let mut c = state.config();
                     let now = tick % 10 != 0 && tick % 15 != 0;
-                    if !c["hidden"].as_bool().unwrap_or(true)
-                        && !c["wlan"].as_bool().unwrap_or(false)
-                    {
+                    if !c["hidden"].as_bool().unwrap_or(true) {
                         if tick % 15 == 0 || now {
                             let data = info(&c).to_string();
                             let _ = beacon
                                 .send_to(data.as_bytes(), (Ipv4Addr::BROADCAST, port(&c, "udp")));
                         }
-                        if c["coap"] == true && (tick % 10 == 0 || now) {
+                        if c["coap_active"] == true && (tick % 10 == 0 || now) {
                             c["device_hash"] = state.radio_info()["device_hash"].clone();
                             for net in hshare_common::networks() {
                                 let Ok(ip) = s(&net, "Address").parse::<Ipv4Addr>() else {
@@ -322,7 +346,7 @@ impl Discovery {
                 tick = (tick + 1) % 30;
             }
         }));
-        Ok(Self { stop, workers })
+        Ok(pc)
     }
 }
 

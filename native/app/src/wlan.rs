@@ -124,7 +124,9 @@ impl Core {
             if let Ok(r) = self.radio() {
                 r.pause()?
             }
-            self.discovery.lock().unwrap().take();
+            if let Some(pc) = self.discovery.lock().unwrap().as_mut() {
+                pc.pause_coap(self)
+            }
         }
         {
             let mut d = self.data.lock().unwrap();
@@ -179,6 +181,18 @@ impl Core {
     fn network_event(self: &Arc<Self>, e: Value, out: &Reply, tx: &commands::WeakSender<Value>) {
         let id = s(&e, "id").to_owned();
         match s(&e, "event") {
+            "broadcast" => {
+                let warning = self.tr(
+                    "部分网卡无法发送局域网广播，请检查连接和防火墙设置",
+                    "Some adapters cannot broadcast. Check your connection and firewall.",
+                );
+                let mut d = self.data.lock().unwrap();
+                if e["failed"] == true {
+                    d.status["Issue"] = json!(warning)
+                } else if d.status["Issue"] == warning {
+                    d.status["Issue"] = json!("")
+                }
+            }
             "networks" => {
                 let waiting = e["addresses"].as_array().is_none_or(|a| a.is_empty());
                 let msg = if waiting {
@@ -344,5 +358,35 @@ impl Core {
         }
         d.tasks[i]["contentMatch"] = json!(found);
         self.mark()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn switch_releases_udp_and_keeps_pc_listener() {
+        // No adapters selected: open the actual LAN engine without advertising.
+        let home = tempfile::tempdir().unwrap();
+        let c = Core::new(
+            json!({"folder":home.path().join("inbox"),"cache":home.path(),"device":"PC","nickname":"PC","type":3,"hidden":true,"coap":true,"ble":false,"require_session":true,"tcp":0,"udp":0}),
+        );
+        c.start().unwrap();
+        let port = c.config()["tcp"].clone();
+        assert_eq!(c.config()["coap_active"], true);
+        for _ in 0..2 {
+            c.discovery.lock().unwrap().as_mut().unwrap().pause_coap(&c);
+            assert_eq!(c.config()["coap_active"], false);
+            c.set("wlan", json!(true));
+            let net = Network::start(&c, vec![]).unwrap();
+            net.command(json!({"do":"networks","nets":[]})).unwrap();
+            *c.wlan.lock().unwrap() = Some(net);
+            c.set_networks(vec![]).unwrap();
+            assert_eq!(c.config()["tcp"], port);
+            assert_eq!(c.config()["coap_active"], true);
+            assert_eq!(c.status()["LANFailed"], false);
+            assert!(!c.config()["wlan"].as_bool().unwrap());
+        }
+        c.shutdown();
     }
 }
