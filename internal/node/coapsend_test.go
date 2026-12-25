@@ -51,7 +51,7 @@ func TestCoAPDiscoveryAndRealSend(t *testing.T) {
 	var peer proto.DeviceInfo
 	for {
 		for _, d := range a.Devices() {
-			if d.Nickname == "CoAP-B" && d.DTCPPort == dtB && d.DFilePort == dfB {
+			if d.UDID == b.Info().UDID && d.Nickname == "CoAP-B" && d.DTCPPort == dtB && d.DFilePort == dfB {
 				peer = d
 			}
 		}
@@ -68,9 +68,11 @@ func TestCoAPDiscoveryAndRealSend(t *testing.T) {
 	if err := os.WriteFile(src, data, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	id, err := a.SendFiles(peer.Summary, []string{src})
+	// LAN, device_discover and share_discover can replace the summary
+	// between selection and send. Use the stable UDID key like the desktop.
+	id, err := a.SendFiles(peer.TableKey(), []string{src})
 	if err != nil {
-		t.Fatalf("send: %v", err)
+		t.Fatalf("send: %v; selected=%+v devices=%+v", err, peer, a.Devices())
 	}
 	if st := stateOf(a, id); st != "done:" {
 		t.Fatalf("send state %s", st)
