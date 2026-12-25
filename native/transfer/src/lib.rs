@@ -5,7 +5,17 @@ mod control;
 mod dfile;
 mod dtcp;
 mod legacy;
+mod media;
 mod preview;
+pub use media::Media;
+pub fn thumbnail(file: &hshare_common::File) -> Option<String> {
+    if !matches!(media::mime(&file.name), "image/*" | "video/*") {
+        return None;
+    }
+    let mut media = Media::default();
+    media.set_thumbnail(&media::local_thumbnail(file)?);
+    media.thumbnail
+}
 mod storage;
 
 pub use dfile::{listen, Server};

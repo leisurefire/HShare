@@ -602,6 +602,7 @@ fn receive_two_batches_on_announced_port() {
     writeln!(peer, "KeepAlive").unwrap();
     assert_eq!(lines.next().unwrap().unwrap(), "KeepAliveACK");
     tx.send(Preview {
+        media: Default::default(),
         session,
         text: None,
         sender: "Phone".into(),

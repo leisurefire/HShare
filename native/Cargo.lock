@@ -1763,6 +1763,7 @@ version = "0.1.0"
 dependencies = [
  "aes",
  "anyhow",
+ "base64 0.22.1",
  "byteorder",
  "cfb-mode",
  "hshare-common",
@@ -1770,6 +1771,8 @@ dependencies = [
  "serde_json",
  "socket2 0.6.7",
  "tempfile",
+ "windows",
+ "windows-future",
 ]
 
 [[package]]

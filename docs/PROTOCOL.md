@@ -242,6 +242,10 @@ repeat fileCount:
 
 HShare accepts positive and negative decimal session IDs and checks that the preview echoes the issued ID. For text, HShare prefers the extra string and falls back to the base content if empty. This interpretation and the text finish exchange need device confirmation. The application receives the message only after acceptance. Outbound text still uses an in-memory file. Extended file fields beyond the common list remain unverified.
 
+For an image or video selection, HShare writes preview type 1, a single JPEG of the first item when available, and the media counters starting at version 400. Tags 1, 2 and 3 carry image, video and APK counts, each with a four-byte big-endian length and four-byte value. A missing thumbnail is a zero-length blob. HShare displays JPEG and PNG previews up to 512 KiB and 2048 pixels per side. Unsupported images fall back to the file summary. Preview metadata never determines storage paths or transfer authorization.
+
+The local Chinese strings in HONOR TrustCircle and PC Manager use separate picture, video, audio and generic file counters (IDS_HONOR_SHARE_FILETYPE_*). Huawei PC Manager 14 has separate file and all-picture receive prompts (IDS_HWSHARE_RECV_FILE_*). HShare shows separate counts for mixed media and uses a generic count if any item is a regular file. This mixed-selection wording is a local choice.
+
 After receiving the preview, the receiver writes a 4-byte length-prefixed optional avatar image (`0x00000000` for none).
 
 > **Note on File Modification Time (`mtime`)**: Neither `DTCP:Data` nor `DFile FILE_HEADER` carries a file modification timestamp (`mtime`) on the wire. Native Phone ↔ PC files therefore receive the local save timestamp on disk.

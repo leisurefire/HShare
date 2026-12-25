@@ -227,7 +227,7 @@ fn sender(
     cmd: TcpStream,
     port: u16,
     files: &[File],
-    preview: impl FnOnce(&str) -> Result<Option<TcpStream>>,
+    preview: impl FnOnce(&str, u32) -> Result<Option<TcpStream>>,
     mut notify: impl FnMut(&str),
     progress: impl FnMut(u64, u64),
 ) -> Result<()> {
@@ -249,7 +249,7 @@ fn sender(
         cmd.handle(&line)?;
         ensure!(Instant::now() < deadline, "DTCP missing session ID");
     };
-    let data = preview(&session)?;
+    let data = preview(&session, cmd.peer_version)?;
     let mut preview_ok = false;
     loop {
         let line = cmd.read(Duration::from_secs(75))?;
@@ -330,7 +330,7 @@ pub fn send_lan(
     files: &[File],
     progress: impl FnMut(u64, u64),
 ) -> Result<(), String> {
-    sender(cmd, dfile_port, files, |_| Ok(None), |_| {}, progress).map_err(|e| e.to_string())
+    sender(cmd, dfile_port, files, |_, _| Ok(None), |_| {}, progress).map_err(|e| e.to_string())
 }
 
 pub fn send_p2p(
@@ -345,7 +345,7 @@ pub fn send_p2p(
         cmd,
         dfile_port,
         files,
-        |session| {
+        |session, version| {
             let mut data = open_data().map_err(anyhow::Error::msg)?;
             let mut avatar = data.try_clone()?;
             avatar.set_read_timeout(Some(Duration::from_secs(8)))?;
@@ -366,6 +366,7 @@ pub fn send_p2p(
                 session,
                 config["device"].as_str().unwrap_or("HShare"),
                 files,
+                version,
             )?;
             data.set_write_timeout(Some(Duration::from_secs(10)))?;
             data.write_all(&preview)?;
@@ -480,10 +481,12 @@ fn receive(
                 }
             }
         }
-        if !cmd.decide(
-            host,
-            json!({"id":id,"peer":name,"files":names,"sizes":sizes,"size":total,"kind":kind}),
-        )? {
+        let mut request = json!({"id":id,"peer":name,"files":names,"sizes":sizes,"size":total,"kind":kind,"count":names.len()});
+        if let Some(p) = &preview {
+            request["media"] = p.media.counts();
+            request["thumbnail"] = json!(p.media.thumbnail);
+        }
+        if !cmd.decide(host, request)? {
             cmd.terminal("reject", "rejectOK");
             bail!("dtcp: transfer rejected by user")
         }

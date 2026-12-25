@@ -132,7 +132,7 @@ impl Permit {
     fn fail(&self, message: String) {
         self.state.lock().unwrap().error = Some(message.clone());
         self.active.store(false, Ordering::Release);
-        (self.host.event)("error", json!(message));
+        (self.host.event)("transfer_error", json!(message));
     }
 }
 
@@ -289,7 +289,7 @@ pub fn listen(host: Host, dtcp_port: u16, dfile_port: u16) -> Result<Server, Str
                             let _ = thread::Builder::new().name("DTCP session".into()).spawn(
                                 move || {
                                     if let Err(e) = dtcp::receive_lan(cmd, &host, rx) {
-                                        (host.event)("error", json!(e.to_string()));
+                                        (host.event)("transfer_error", json!(e.to_string()));
                                     }
                                 },
                             );

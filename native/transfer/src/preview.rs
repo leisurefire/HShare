@@ -1,5 +1,6 @@
 //! Big-endian DTCP:Data stream. Unlike the legacy TCP stream, the strings
 //! carry byte counts, including for UTF-8 names.
+use crate::{media, Media};
 use anyhow::{ensure, Result};
 use byteorder::{BigEndian as BE, ReadBytesExt, WriteBytesExt};
 use hshare_common::File;
@@ -16,6 +17,7 @@ pub struct Preview {
     pub total: u64,
     pub files: Vec<(String, u64)>,
     pub text: Option<String>,
+    pub media: Media,
 }
 
 fn string(input: &mut impl Read) -> Result<String> {
@@ -24,18 +26,27 @@ fn string(input: &mut impl Read) -> Result<String> {
     Ok(String::from_utf8(bytes)?)
 }
 
-/// Consume optional thumbnails, media counts and avatar without retaining them.
 pub(crate) fn skip_blob(input: &mut impl Read) -> Result<()> {
-    let length = u64::from(input.read_u32::<BE>()?);
+    read_blob(input, 0).map(|_| ())
+}
+
+fn read_blob(input: &mut impl Read, limit: usize) -> Result<Vec<u8>> {
+    let length = input.read_u32::<BE>()? as usize;
     ensure!(length <= 32 << 20, "DTCP:Data blob too large");
+    if length <= limit {
+        let mut bytes = vec![0; length];
+        input.read_exact(&mut bytes)?;
+        return Ok(bytes);
+    }
+    let length = length as u64;
     ensure!(
         io::copy(&mut input.take(length), &mut io::sink())? == length,
         "DTCP:Data truncated blob"
     );
-    Ok(())
+    Ok(Vec::new())
 }
 
-fn decode(input: &mut impl Read, peer_version: u32) -> Result<Preview> {
+pub(super) fn decode(input: &mut impl Read, peer_version: u32) -> Result<Preview> {
     let mut input = input.take(96 << 20);
     let r = &mut input;
     let session = string(r)?;
@@ -58,6 +69,7 @@ fn decode(input: &mut impl Read, peer_version: u32) -> Result<Preview> {
             total: text.len() as u64,
             files: Vec::new(),
             text: Some(text),
+            media: Media::default(),
         });
     }
     ensure!(
@@ -67,10 +79,12 @@ fn decode(input: &mut impl Read, peer_version: u32) -> Result<Preview> {
     string(r)?; // first name
     r.read_u64::<BE>()?; // preview size
     r.read_u32::<BE>()?; // file count, also present in MediaPreviewInfo
+    let mut media = Media::default();
+    let mut tlv = Vec::new();
     if kind == 1 {
-        skip_blob(r)?; // a single thumbnail byte buffer for the whole selection
+        media.set_thumbnail(&read_blob(r, media::MAX_THUMB)?);
         if peer_version >= 400 {
-            skip_blob(r)?; // optional media count TLVs introduced in version 400
+            tlv = read_blob(r, 4096)?;
         }
     }
     let n = r.read_u32::<BE>()?;
@@ -84,7 +98,7 @@ fn decode(input: &mut impl Read, peer_version: u32) -> Result<Preview> {
         string(r)?; // relative path
         string(r)?; // display name
         let size = r.read_u64::<BE>()?;
-        string(r)?; // MIME
+        media.add(&name, &string(r)?, 1);
         ensure!(
             !name.is_empty() && size <= crate::dfile::MAX_FILE_SIZE,
             "invalid DFile entry"
@@ -96,7 +110,14 @@ fn decode(input: &mut impl Read, peer_version: u32) -> Result<Preview> {
         .try_fold(0u64, |acc, (_, size)| acc.checked_add(*size))
         .ok_or_else(|| anyhow::anyhow!("DTCP:Data file sizes overflow"))?;
     ensure!(total == bytes, "DTCP:Data file sizes do not match preview");
+    if files
+        .iter()
+        .all(|(name, _)| media::mime(name) != "notMedia" || !name.contains('.'))
+    {
+        media.read_counts(&tlv, n);
+    }
     Ok(Preview {
+        media,
         session,
         sender,
         total,
@@ -123,7 +144,7 @@ pub fn read_preview_for_version(
     read(data, peer_version).map_err(|e| e.to_string())
 }
 
-pub(crate) fn encode(session: &str, sender: &str, files: &[File]) -> Result<Vec<u8>> {
+pub(crate) fn encode(session: &str, sender: &str, files: &[File], version: u32) -> Result<Vec<u8>> {
     fn put(out: &mut Vec<u8>, s: &str) -> Result<()> {
         out.write_u16::<BE>(s.len().try_into()?)?;
         out.write_all(s.as_bytes())?;
@@ -141,10 +162,15 @@ pub(crate) fn encode(session: &str, sender: &str, files: &[File]) -> Result<Vec<
     put(&mut buf, session)?;
     buf.write_u64::<BE>(total)?;
     buf.write_u32::<BE>(6)?;
-    buf.write_u32::<BE>(2)?;
+    let mut media = Media::default();
+    for f in files {
+        media.add(&f.name, "", 1);
+    }
+    let visual = media.images + media.videos == files.len() as u32;
+    buf.write_u32::<BE>(if visual { 1 } else { 2 })?;
     for s in [
         sender,
-        "FileInfo",
+        if visual { "MediaInfo" } else { "FileInfo" },
         "{content:content}",
         "source",
         &files[0].name,
@@ -153,25 +179,26 @@ pub(crate) fn encode(session: &str, sender: &str, files: &[File]) -> Result<Vec<
     }
     buf.write_u64::<BE>(total)?;
     buf.write_u32::<BE>(files.len() as u32)?;
+    if visual {
+        let thumb = media::local_thumbnail(&files[0]).unwrap_or_default();
+        buf.write_u32::<BE>(thumb.len() as u32)?;
+        buf.extend_from_slice(&thumb);
+        if version >= 400 {
+            buf.write_u32::<BE>(27)?;
+            for (tag, count) in [(1, media.images), (2, media.videos), (3, 0)] {
+                buf.push(tag);
+                buf.write_u32::<BE>(4)?;
+                buf.write_u32::<BE>(count)?;
+            }
+        }
+    }
     buf.write_u32::<BE>(files.len() as u32)?;
     for file in files {
         put(&mut buf, &file.name)?;
         put(&mut buf, "")?;
         put(&mut buf, &file.name)?;
         buf.write_u64::<BE>(file.size)?;
-        let mime = match file
-            .name
-            .rsplit('.')
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "jpg" | "jpeg" | "png" | "gif" | "bmp" | "webp" | "heic" => "image/*",
-            "mp4" | "mov" | "avi" | "mkv" | "3gp" | "webm" => "video/*",
-            _ => "notMedia",
-        };
-        put(&mut buf, mime)?;
+        put(&mut buf, media::mime(&file.name))?;
     }
     Ok(buf)
 }
@@ -187,24 +214,22 @@ mod tests {
             name: "分享.png".into(),
             size: 206,
         };
-        let bytes = encode("-123", "test", &[file]).unwrap();
+        let bytes = encode("-123", "test", std::slice::from_ref(&file), 700).unwrap();
         let preview = decode(&mut bytes.as_slice(), 700).unwrap();
         assert_eq!(preview.files, [("分享.png".into(), 206)]);
+        assert_eq!(preview.media.images, 1);
+        assert_eq!(bytes[21], 1);
         assert!(bytes.ends_with(b"image/*"));
-        let mut media = bytes.clone();
-        media[21] = 1;
-        let offset = bytes.len() - (2 + 10 + 2 + 2 + 10 + 8 + 2 + 7 + 4);
-        media.splice(
-            offset..offset,
-            [0, 0, 0, 2, 255, 216, 0, 0, 0, 9, 1, 0, 0, 0, 4, 0, 0, 0, 1],
-        );
-        assert_eq!(
-            decode(&mut media.as_slice(), 700).unwrap().files,
-            preview.files
-        );
         for n in 0..bytes.len() {
             assert!(decode(&mut &bytes[..n], 700).is_err());
         }
+        let pdf = File {
+            name: "document.pdf".into(),
+            ..file.clone()
+        };
+        let bytes = encode("-123", "test", &[file, pdf], 700).unwrap();
+        assert_eq!(bytes[21], 2);
+        assert_eq!(decode(&mut bytes.as_slice(), 700).unwrap().files.len(), 2);
     }
 
     #[test]
@@ -215,27 +240,29 @@ mod tests {
             path: Default::default(),
             inline: None,
         };
-        let mut bytes = encode("-123", "test", &vec![file; 65]).unwrap();
-        bytes[21] = 1;
-        let count = 65u32.to_be_bytes();
-        let offset = bytes
-            .windows(8)
-            .position(|p| p == [count, count].concat())
-            .unwrap()
-            + 4;
-        let mut legacy = bytes.clone();
-        legacy.splice(offset..offset, [0, 0, 0, 0]);
-        let preview = decode(&mut legacy.as_slice(), 200).unwrap();
-        assert_eq!(preview.files.len(), 65);
-        assert_eq!(preview.total, 65 * 17);
-        let mut thumbnail = vec![0, 0, 0, 3, 1, 2, 3, 0, 0, 0, 27];
-        for (tag, value) in [(1, 65), (2, 0), (3, 0)] {
-            thumbnail.extend([tag, 0, 0, 0, 4, 0, 0, 0, value]);
-        }
-        bytes.splice(offset..offset, thumbnail);
-        for version in [400, 600, 700, 800, 900] {
+        let files = vec![file; 65];
+        for version in [200, 400, 600, 700, 800, 900] {
+            let mut bytes = encode("-123", "test", &files, version).unwrap();
+            let count = 65u32.to_be_bytes();
+            let offset = bytes
+                .windows(8)
+                .position(|p| p == [count, [0; 4]].concat())
+                .unwrap()
+                + 4;
+            let png = include_bytes!("../../../desktop/icon.png");
+            let mut blob = (png.len() as u32).to_be_bytes().to_vec();
+            blob.extend(png);
+            bytes.splice(offset..offset + 4, blob);
             let mut input = bytes.as_slice();
-            assert_eq!(decode(&mut input, version).unwrap().files, preview.files);
+            let preview = decode(&mut input, version).unwrap();
+            assert_eq!(preview.media.images, 65);
+            assert!(preview
+                .media
+                .thumbnail
+                .unwrap()
+                .starts_with("data:image/png;base64,"));
+            assert_eq!(preview.files.len(), 65);
+            assert_eq!(preview.total, 65 * 17);
             assert!(input.is_empty());
         }
     }
