@@ -115,9 +115,58 @@ fn options(meta: &fs::Metadata) -> io::Result<SimpleFileOptions> {
     Ok(SimpleFileOptions::default().last_modified_time(stamp))
 }
 
+fn is_incompressible(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "jpg"
+            | "jpeg"
+            | "png"
+            | "gif"
+            | "webp"
+            | "heic"
+            | "heif"
+            | "avif"
+            | "mp4"
+            | "mov"
+            | "mkv"
+            | "webm"
+            | "avi"
+            | "m4v"
+            | "mp3"
+            | "m4a"
+            | "aac"
+            | "flac"
+            | "ogg"
+            | "opus"
+            | "zip"
+            | "7z"
+            | "rar"
+            | "gz"
+            | "xz"
+            | "bz2"
+            | "zst"
+            | "pdf"
+            | "apk"
+            | "ipa"
+            | "docx"
+            | "xlsx"
+            | "pptx"
+            | "dmg"
+            | "woff"
+            | "woff2"
+    )
+}
+
 fn pack(root: &Path, dest: &Path) -> io::Result<()> {
-    use std::io::Write;
-    let mut zip = ZipWriter::new(BufWriter::new(fs::File::create_new(dest)?));
+    use std::io::{Read, Write};
+    let mut zip = ZipWriter::new(BufWriter::with_capacity(
+        256 << 10,
+        fs::File::create_new(dest)?,
+    ));
+    let mut buf = vec![0u8; 256 << 10];
     let stage = dest.parent().unwrap().canonicalize()?;
     let mut walk = WalkDir::new(root)
         .follow_root_links(false)
@@ -150,11 +199,25 @@ fn pack(root: &Path, dest: &Path) -> io::Result<()> {
         if meta.file_attributes() & 0x400 != 0 || !meta.is_file() {
             return Err(io::Error::other("File replaced"));
         }
+        let method = if meta.len() == 0 || is_incompressible(path) {
+            zip::CompressionMethod::Stored
+        } else {
+            zip::CompressionMethod::Deflated
+        };
         let opts = options(&meta)?
             .large_file(meta.len() >= u32::MAX as u64)
-            .compression_method(zip::CompressionMethod::Deflated);
+            .compression_method(method);
         zip.start_file(rel, opts)?;
-        if io::copy(&mut input, &mut zip)? != meta.len() {
+        let mut copied = 0u64;
+        loop {
+            let n = input.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            zip.write_all(&buf[..n])?;
+            copied += n as u64;
+        }
+        if copied != meta.len() {
             return Err(io::Error::other("File size changed"));
         }
     }
@@ -178,6 +241,7 @@ mod tests {
         let folder = tmp.path().join("照片");
         fs::create_dir_all(folder.join("空目录")).unwrap();
         fs::write(folder.join("hello.txt"), "hello").unwrap();
+        fs::write(folder.join("photo.JPG"), b"\xff\xd8\xff\xe0test").unwrap();
         let original = tmp.path().join("照片.zip");
         fs::write(&original, b"old").unwrap();
         let paths = select(&[folder, original.clone()]).unwrap();
@@ -185,10 +249,18 @@ mod tests {
         assert_eq!(ready.files[0].name, "照片 (1).zip");
         let path = ready.files[0].path.clone();
         let mut archive = zip::ZipArchive::new(fs::File::open(&path).unwrap()).unwrap();
-        for name in ["照片/空目录/", "照片/hello.txt"] {
+        for name in ["照片/空目录/", "照片/hello.txt", "照片/photo.JPG"] {
             let stamp = archive.by_name(name).unwrap().last_modified().unwrap();
             assert!(stamp.year() > 1980);
         }
+        assert_eq!(
+            archive.by_name("照片/hello.txt").unwrap().compression(),
+            zip::CompressionMethod::Deflated
+        );
+        assert_eq!(
+            archive.by_name("照片/photo.JPG").unwrap().compression(),
+            zip::CompressionMethod::Stored
+        );
         assert!(archive.file_names().any(|n| n == "照片/空目录/"));
         assert!(archive.file_names().any(|n| n == "照片/hello.txt"));
         drop(archive);
