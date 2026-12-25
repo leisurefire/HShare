@@ -42,8 +42,7 @@ type Request struct {
 type State struct {
 	Alias, ShareNickname           string
 	AlwaysAllow, Working, Packing  bool
-	Invisible, Limited             bool
-	KnownSenders                   int
+	Invisible                      bool
 	LANName                        string
 	LAN                            string
 	LANFailed                      bool
@@ -100,8 +99,6 @@ func (d *Desktop) Snapshot() State {
 		return s
 	}
 	s.Invisible = d.n.Hidden()
-	s.Limited = d.n.Limited()
-	s.KnownSenders = d.n.KnownSenders()
 	s.Radio = d.n.BLEInfo()
 	s.Preference = d.preference
 	s.Bluetooth = s.Radio["enabled"] == true

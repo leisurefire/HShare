@@ -27,6 +27,7 @@ import (
 	"honshare/internal/dfile"
 	"honshare/internal/outgoing"
 	"honshare/internal/proto"
+	"honshare/internal/ui"
 	"honshare/internal/winrt"
 )
 
@@ -75,12 +76,17 @@ type Config struct {
 	BLE bool
 	// BLEBackend selects the BLE advertising driver backend:
 	//   - "winrt" (safe default): pure Windows WinRT APIs only
-	//   - "intel-ioctl" (opt-in): direct Win32 IOCTL to Intel OEM BT multi-adv driver (HONOR/Huawei GUIDs)
-	//   - "realtek-dll" (opt-in): dynamic loader for locally installed RealtekBTHuawei.dll
-	//   - "auto-oem" (opt-in): tries intel-ioctl -> realtek-dll -> winrt fallback
+	//   - "intel-ioctl" (opt-in): direct Win32 IOCTL to Intel OEM BT multi-adv driver
+	//   - "realtek-ioctl" (opt-in): zero-DLL Win32 IOCTL to Realtek BtFilter multi-adv driver
+	//   - "qualcomm-hci" (opt-in): zero-DLL BluetoothAPIs HCI vendor command (0xFD54)
+	//   - "mediatek-ioctl" (opt-in): zero-DLL Win32 IOCTL to MediaTek mtkbtfilter driver
+	//   - "realtek-dll" (opt-in): decoupled external loader for RealtekBTHuawei.dll
+	//   - "auto-oem" (opt-in): tries intel-ioctl -> realtek-ioctl -> qualcomm-hci -> mediatek-ioctl -> realtek-dll -> winrt
 	BLEBackend string
 	// RealtekDLL optionally specifies an explicit path to RealtekBTHuawei.dll for realtek-dll backend.
 	RealtekDLL string
+	// DriversDir optionally specifies a decoupled external driver directory (overrides default drivers/ search).
+	DriversDir string
 	// ProtocolStack selects which discovery/interop stack profile to advertise:
 	//   - "dual" (default): interoperates with both HONOR Share and Huawei Share (HarmonyOS)
 	//   - "honor": HONOR Share profile (flags 0x5389, 0x0E/0x0F + 0x1F/0x2F)
@@ -107,19 +113,17 @@ type Node struct {
 	wg      sync.WaitGroup
 
 	// CoAP discovery state (real HONOR protocol).
-	coapConn                            *net.UDPConn // bound to :5684 (SO_REUSEADDR)
-	coapDone                            chan struct{}
-	phonePaused                         atomic.Bool
-	invisible, limited, stopUnconfirmed atomic.Bool
-	beacons                             sync.RWMutex
-	historyMu                           sync.Mutex
-	senders                             map[[32]byte]struct{}
-	local                               atomic.Pointer[localProfile]
-	bleScanStatus, bleScanError         string
-	shareConn                           *net.UDPConn // bound to :5700 (SO_REUSEADDR)
-	coapMID                             atomic.Uint32
-	coapRandom                          int
-	shareToken                          [6]byte
+	coapConn                    *net.UDPConn // bound to :5684 (SO_REUSEADDR)
+	coapDone                    chan struct{}
+	phonePaused                 atomic.Bool
+	invisible, stopUnconfirmed  atomic.Bool
+	beacons                     sync.RWMutex
+	local                       atomic.Pointer[localProfile]
+	bleScanStatus, bleScanError string
+	shareConn                   *net.UDPConn // bound to :5700 (SO_REUSEADDR)
+	coapMID                     atomic.Uint32
+	coapRandom                  int
+	shareToken                  [6]byte
 	// appActive mirrors the real PC's "appActive"/"nScore:100" beacon state:
 	// set through SetAppActive when the share UI is open.
 	appActive atomic.Bool
@@ -304,7 +308,7 @@ type localProfile struct{ nickname, device, dir string }
 
 func (n *Node) SetLocalProfile(nickname, device, dir string, commit func() error) error {
 	if !n.p2pMu.TryLock() {
-		return errors.New("直连进行中，请稍后修改资料")
+		return errors.New(ui.Text("直连进行中，请稍后修改资料", "Wait for Wi-Fi Direct to finish before editing your profile."))
 	}
 	defer n.p2pMu.Unlock()
 	if err := commit(); err != nil {
@@ -1379,7 +1383,7 @@ func (n *Node) SendFiles(target string, paths []string) (string, error) {
 func (n *Node) SendPrepared(target string, files []outgoing.File) (string, error) {
 	d, ok := n.table.Get(target)
 	if !ok || d.TableKey() != target {
-		return "", errors.New("设备已离线，请重新选择")
+		return "", errors.New(ui.Text("设备已离线，请重新选择", "Device offline. Select another device."))
 	}
 	var metas []proto.FileMeta
 	taskID := fmt.Sprintf("s%d", n.nextID.Add(1))
@@ -1401,11 +1405,22 @@ func (n *Node) SendPrepared(target string, files []outgoing.File) (string, error
 	return n.sendFileList(target, d, taskID, metas, total)
 }
 
-// sendFileList picks the transport: peers that advertise the real HONOR
-// stack ports (DTCP + DFile) are served with the real protocol (DTCP text
-// session + DFile UDP); everything else uses the honshare LAN protocol.
+// sendFileList picks the transport:
+//  1. If a BLE peer is also known on the same local LAN with real HONOR stack
+//     ports (DTCP + DFile), try the direct LAN fast-path first so Wi-Fi is not
+//     interrupted for P2P; fall back transparently to BLE+P2P if TCP dial fails.
+//  2. BLE-only peers use BLE GATT + Wi-Fi Direct / Hotspot.
+//  3. LAN peers advertising DTCP + DFile use sendRealFiles.
+//  4. Everything else uses the honshare LAN protocol.
 func (n *Node) sendFileList(target string, d proto.DeviceInfo, taskID string, metas []proto.FileMeta, total int64) (string, error) {
 	if d.BLEAddr != "" && n.bleRunning() {
+		if lanPeer, ok := n.findSameLANPeer(d); ok {
+			if tid, err := n.trySameLANSend(lanPeer, taskID, metas, total); err == nil {
+				return tid, nil
+			} else if !errors.Is(err, errSameLANDialFailed) {
+				return tid, err
+			}
+		}
 		return n.sendBLEFiles(d, taskID, metas, total)
 	}
 	if d.DTCPPort > 0 && d.DFilePort > 0 {
@@ -1426,6 +1441,81 @@ func (n *Node) sendFileList(target string, d proto.DeviceInfo, taskID string, me
 	})
 }
 
+var errSameLANDialFailed = errors.New("same-lan tcp dial failed")
+
+// findSameLANPeer checks if a BLE-discovered peer also has a reachable same-LAN
+// CoAP/DTCP+DFile entry so transfers can skip Wi-Fi Direct AP teardown/startup.
+func (n *Node) findSameLANPeer(d proto.DeviceInfo) (proto.DeviceInfo, bool) {
+	var match proto.DeviceInfo
+	for _, p := range n.table.List() {
+		if p.IP == "" || p.DTCPPort <= 0 || p.DFilePort <= 0 || !samePeerIdentity(d, p) || !sameLocalSubnet(p.IP) {
+			continue
+		}
+		if match.IP != "" {
+			return proto.DeviceInfo{}, false // Ambiguous. Keep the selected Bluetooth route.
+		}
+		match = p
+	}
+	return match, match.IP != ""
+}
+
+func samePeerIdentity(a, b proto.DeviceInfo) bool {
+	matched := false
+	for _, pair := range [][2]string{{a.DeviceHash, b.DeviceHash}, {a.UDID, b.UDID}, {a.BLESummary, b.BLESummary}} {
+		if pair[0] != "" && pair[1] != "" {
+			if !strings.EqualFold(pair[0], pair[1]) {
+				return false
+			}
+			matched = true
+		}
+	}
+	return matched || a.Summary != "" && strings.EqualFold(a.Summary, b.Summary)
+}
+
+func sameLocalSubnet(ipStr string) bool {
+	ip := net.ParseIP(ipStr)
+	if ip == nil {
+		return false
+	}
+	ip4 := ip.To4()
+	if ip4 == nil {
+		return false
+	}
+	if ip4.IsLoopback() {
+		return true
+	}
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return false
+	}
+	for _, a := range addrs {
+		ipNet, ok := a.(*net.IPNet)
+		if !ok || ipNet.IP == nil {
+			continue
+		}
+		local4 := ipNet.IP.To4()
+		if local4 == nil || local4.IsLoopback() || local4.IsLinkLocalUnicast() {
+			continue
+		}
+		if ipNet.Contains(ip4) {
+			return true
+		}
+	}
+	return false
+}
+
+func (n *Node) trySameLANSend(d proto.DeviceInfo, taskID string, metas []proto.FileMeta, total int64) (string, error) {
+	dtcpAddr := net.JoinHostPort(d.IP, fmt.Sprintf("%d", d.DTCPPort))
+	conn, err := net.DialTimeout("tcp4", dtcpAddr, 1800*time.Millisecond)
+	if err != nil {
+		n.emit("log", d.Summary, fmt.Sprintf("same-LAN fast-path %s unreachable (%v), falling back to BLE+P2P", dtcpAddr, err), nil)
+		return "", errSameLANDialFailed
+	}
+	n.emit("stage", "", ui.Text("发送 · 已通过局域网连接手机", "Sending · Connected to the phone over the local network"), nil)
+	n.emit("log", d.Summary, fmt.Sprintf("same-LAN fast-path connected to %s (skipping Wi-Fi Direct)", dtcpAddr), nil)
+	return n.sendRealFilesConn(conn, d, taskID, metas, total)
+}
+
 func dfileSources(metas []proto.FileMeta) ([]proto.DFileFileInfo, []dfile.Source) {
 	infos := make([]proto.DFileFileInfo, len(metas))
 	sources := make([]dfile.Source, len(metas))
@@ -1444,6 +1534,21 @@ func dfileSources(metas []proto.FileMeta) ([]proto.DFileFileInfo, []dfile.Source
 // a DTCP text command session (sender role) followed by a DFile UDP transfer.
 // A FileMeta with inline Data (used for text shares) needs no Paths entry.
 func (n *Node) sendRealFiles(d proto.DeviceInfo, taskID string, metas []proto.FileMeta, total int64) (string, error) {
+	dtcpAddr := net.JoinHostPort(d.IP, fmt.Sprintf("%d", d.DTCPPort))
+	conn, err := net.DialTimeout("tcp", dtcpAddr, 6*time.Second)
+	if err != nil {
+		task := TaskInfo{ID: taskID, Dir: "send", Peer: d.Summary, PeerName: pick(d.Nickname, d.Summary), Kind: "file", Bytes: total, State: "error", Error: err.Error(), Started: time.Now()}
+		for _, m := range metas {
+			task.Files = append(task.Files, m.FileName)
+		}
+		n.addTask(task)
+		return taskID, fmt.Errorf("dtcp dial %s: %w", dtcpAddr, err)
+	}
+	return n.sendRealFilesConn(conn, d, taskID, metas, total)
+}
+
+func (n *Node) sendRealFilesConn(conn net.Conn, d proto.DeviceInfo, taskID string, metas []proto.FileMeta, total int64) (string, error) {
+	defer conn.Close()
 	task := TaskInfo{ID: taskID, Dir: "send", Peer: d.Summary, PeerName: pick(d.Nickname, d.Summary), Kind: "file", Bytes: total, State: "pending", Started: time.Now()}
 	for _, m := range metas {
 		task.Files = append(task.Files, m.FileName)
@@ -1451,17 +1556,10 @@ func (n *Node) sendRealFiles(d proto.DeviceInfo, taskID string, metas []proto.Fi
 	n.addTask(task)
 
 	files, data := dfileSources(metas)
-	dtcpAddr := net.JoinHostPort(d.IP, fmt.Sprintf("%d", d.DTCPPort))
 	dfileAddr := net.JoinHostPort(d.IP, fmt.Sprintf("%d", d.DFilePort))
-	conn, err := net.DialTimeout("tcp", dtcpAddr, 6*time.Second)
-	if err != nil {
-		n.updateTask(taskID, func(t *TaskInfo) { t.State = "error"; t.Error = err.Error() })
-		return taskID, fmt.Errorf("dtcp dial %s: %w", dtcpAddr, err)
-	}
-	defer conn.Close()
 	tc := proto.NewDTCPTextConn(conn)
 	st, err := tc.RunDTCPSender(proto.DTCPVersionPC, func() error {
-		cli, err := dfile.NewClient(dfileAddr, 1)
+		cli, err := dfile.NewClientFrom(dfileAddr, 1, conn.LocalAddr().(*net.TCPAddr).IP)
 		if err != nil {
 			return err
 		}
@@ -1494,7 +1592,15 @@ func (n *Node) SendText(target, text string) (string, error) {
 	taskID := fmt.Sprintf("s%d", n.nextID.Add(1))
 	if d.BLEAddr != "" && n.bleRunning() {
 		tb := []byte(text)
-		return n.sendBLEFiles(d, taskID, []proto.FileMeta{{FileName: "1.txt", Size: int64(len(tb)), FileNum: 1, Data: tb}}, int64(len(tb)))
+		metas := []proto.FileMeta{{FileName: "1.txt", Size: int64(len(tb)), FileNum: 1, Data: tb}}
+		if lanPeer, ok := n.findSameLANPeer(d); ok {
+			if tid, err := n.trySameLANSend(lanPeer, taskID, metas, int64(len(tb))); err == nil {
+				return tid, nil
+			} else if !errors.Is(err, errSameLANDialFailed) {
+				return tid, err
+			}
+		}
+		return n.sendBLEFiles(d, taskID, metas, int64(len(tb)))
 	}
 	if d.DTCPPort > 0 && d.DFilePort > 0 {
 		tb := []byte(text)

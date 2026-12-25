@@ -153,7 +153,7 @@ func hiddenAtStartup(dir string) bool {
 }
 
 func (d *Desktop) SetVisibility(mode string) error {
-	if mode != "all" && mode != "hidden" && mode != "known" && mode != "clear" {
+	if mode != "all" && mode != "hidden" {
 		return errors.New("未知可见性")
 	}
 	hidden := mode != "all"
@@ -169,9 +169,6 @@ func (d *Desktop) SetVisibility(mode string) error {
 	d.mu.Unlock()
 	if !ready || w != nil || len(d.n.Pending()) != 0 {
 		return errors.New("请先结束传输并切回蓝牙直连")
-	}
-	if mode == "clear" && !d.n.Limited() {
-		return d.n.ClearSenders()
 	}
 	marker := filepath.Join(d.configDir, "hidden")
 	if hidden {
@@ -190,15 +187,6 @@ func (d *Desktop) SetVisibility(mode string) error {
 			d.issue = ""
 		}
 		d.mu.Unlock()
-		if mode == "clear" {
-			return d.n.ClearSenders()
-		}
-		if mode == "known" {
-			if len(inspectServices().Conflicts) > 0 {
-				return errors.New("分享服务冲突，已保持隐藏")
-			}
-			return d.n.StartLimited()
-		}
 		return nil
 	}
 	if !d.n.Hidden() {

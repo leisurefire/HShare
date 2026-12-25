@@ -30,7 +30,7 @@ func TestInstalledRadioProbe(t *testing.T) {
 	}
 	n := &Node{radio: *r, bridge: b}
 	info := n.BLEInfo()
-	t.Logf("default=%s hardware=%s driver=%s Intel=%v (%s v%d) Realtek DLL=%v eligible=%v", r.RadioVendor, r.RadioHardware, r.RadioDriver, info["intel_ioctl_available"], r.IntelIoctlVendor, r.IntelApiVer, r.RealtekDllAvailable, info["realtek_available"])
+	t.Logf("default=%s hardware=%s driver=%s Intel=%v Realtek=%v Realtek DLL=%v Qualcomm=%v MediaTek=%v", r.RadioVendor, r.RadioHardware, r.RadioDriver, info["intel_ioctl_available"], info["realtek_ioctl_available"], info["realtek_available"], info["qualcomm_hci_available"], info["mediatek_ioctl_available"])
 	if info["enabled"] != true || r.RadioHardware == "" || r.RadioDriver == "" {
 		t.Fatal("default radio metadata unavailable")
 	}
@@ -60,6 +60,23 @@ func TestRegisteredServiceRequiresOEM(t *testing.T) {
 	r["single_status"] = "Started(Success)"
 	if validateBroadcast("winrt", r) == nil {
 		t.Fatal("WinRT must confirm a real advertisement")
+	}
+	for _, tc := range []struct {
+		backend, slotsKey string
+	}{
+		{"realtek-ioctl", "realtek_slots"},
+		{"qualcomm-hci", "qualcomm_slots"},
+		{"mediatek-ioctl", "mediatek_slots"},
+	} {
+		oem := map[string]any{
+			"backend_used":      tc.backend,
+			"gatt_status":       "Registered",
+			"gatt_discoverable": false,
+			tc.slotsKey:         []any{"slot0"},
+		}
+		if err := validateBroadcast(tc.backend, oem); err != nil {
+			t.Fatalf("%s registered OEM failed: %v", tc.backend, err)
+		}
 	}
 }
 
@@ -123,43 +140,11 @@ func TestDiscoveryPrivacy(t *testing.T) {
 		t.Fatal(err)
 	}
 	n.sendBeacon() // no UDP socket: hidden mode must return before any write
-	if !n.Hidden() || n.permitSender([]byte("x")) || n.StartLimited() == nil || n.SwitchDiscovery("auto", false) == nil {
-		t.Fatal("must stay hidden with no history")
-	}
-	n.rememberSender([]byte("first"))
-	n.rememberSender([]byte("first"))
-	if n.KnownSenders() != 1 {
-		t.Fatal("key dedup")
-	}
-	n.limited.Store(true)
-	if !n.permitSender([]byte("first")) || n.permitSender([]byte("other")) || n.permitSender(nil) {
-		t.Fatal("sender check")
-	}
-	if n.ClearSenders() == nil {
-		t.Fatal("must stop restricted broadcasts before clearing")
-	}
-	if err := n.SetHidden(true, "", false); err != nil {
-		t.Fatal(err)
-	}
-	if n.ClearSenders() != nil || n.KnownSenders() != 0 || n.Limited() {
-		t.Fatal("reset")
+	if !n.Hidden() || n.SwitchDiscovery("auto", false) == nil {
+		t.Fatal("switching discovery must not override hidden mode")
 	}
 	if err := n.SetHidden(false, "", false); err != nil || n.Hidden() {
 		t.Fatal("restore")
-	}
-}
-func TestIntelCorrelationOnly(t *testing.T) {
-	key := []byte("local-key-for-test-only")
-	a, b := proto.EncodeBLESecureAdv(key, "0123456789AB")
-	req := winrt.AdvStartReq{Backend: "intel-ioctl", SvcData: []byte("secret"), MfgData: []byte("secret"), Slots: []winrt.AdvSlot{{SvcData: []byte("secret")}, {MfgData: a, SvcData: b}, {MfgData: proto.EncodeBLESecure1E(key)}}}
-	if err := restrictIntel(&req); err != nil {
-		t.Fatal(err)
-	}
-	if len(req.Slots) != 2 || len(req.SvcData)+len(req.MfgData)+len(req.GattServiceData) != 0 || req.Slots[0].MfgData[0] != 0x1f || req.Slots[1].MfgData[0] != 0x1e {
-		t.Fatal("unexpected public data")
-	}
-	if restrictIntel(&req) == nil {
-		t.Fatal("must reject incomplete input")
 	}
 }
 func TestBLECacheAndCompatibility(t *testing.T) {
@@ -190,6 +175,9 @@ func TestBLECacheAndCompatibility(t *testing.T) {
 func TestDiscoveryPlugins(t *testing.T) {
 	intel := winrt.AdapterInfo{RadioVendor: "Intel", IntelIoctlAvailable: true, RealtekDllAvailable: true}
 	rtk := winrt.AdapterInfo{RadioVendor: "Realtek", RealtekDllAvailable: true, IntelIoctlAvailable: true}
+	rtkIoctl := winrt.AdapterInfo{RadioVendor: "Realtek", RealtekIoctlAvailable: true, RealtekDllAvailable: true}
+	qcom := winrt.AdapterInfo{RadioVendor: "Qualcomm", QualcommHciAvailable: true}
+	mtk := winrt.AdapterInfo{RadioVendor: "MediaTek", MediaTekIoctlAvailable: true}
 	for _, tc := range []struct {
 		name, choice string
 		radio        winrt.AdapterInfo
@@ -197,7 +185,11 @@ func TestDiscoveryPlugins(t *testing.T) {
 		fail, want   string
 	}{
 		{"intel with unrelated DLL", "auto", intel, false, "", "intel-ioctl"},
+		{"realtek ioctl preferred over DLL", "auto", rtkIoctl, false, "", "realtek-ioctl"},
+		{"realtek ioctl fallback to DLL", "auto", rtkIoctl, false, "realtek-ioctl", "realtek-ioctl realtek-dll"},
 		{"realtek with second radio", "auto", rtk, false, "", "realtek-dll"},
+		{"qualcomm hci native", "auto", qcom, false, "", "qualcomm-hci"},
+		{"mediatek ioctl native", "auto", mtk, false, "", "mediatek-ioctl"},
 		{"no vendor opt-in", "winrt-compat", intel, false, "", "compat"},
 		{"services busy", "auto", intel, true, "", "compat"},
 		{"no silent vendor switch", "intel-ioctl", rtk, false, "", "compat"},
@@ -360,22 +352,20 @@ func TestDiscoveryRoutesAdvertiseLocalSubnet(t *testing.T) {
 
 func TestCompactSendProfile(t *testing.T) {
 	for _, tc := range []struct {
-		name, fail, order       string
-		hidden, limited, reject bool
-		sends                   int
+		name, fail, order string
+		hidden, reject    bool
+		sends             int
 	}{
-		{"normal", "", "compat compact", false, false, false, 1},
-		{"reject once", "", "compat compact", false, false, true, 1},
-		{"fallback before offer", "compat", "compat single-legacy compact", false, false, false, 1},
-		{"failed preparation", "both", "compat single-legacy compact", false, false, false, 0},
-		{"hidden", "", "", true, false, false, 1},
-		{"limited", "", "", true, true, false, 1},
+		{"normal", "", "compat compact", false, false, 1},
+		{"reject once", "", "compat compact", false, true, 1},
+		{"fallback before offer", "compat", "compat single-legacy compact", false, false, 1},
+		{"failed preparation", "both", "compat single-legacy compact", false, false, 0},
+		{"hidden", "", "", true, false, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			n, _ := New(Config{Nickname: "PC", StartHidden: tc.hidden, ReceiveDir: t.TempDir()})
 			n.bleBackendUsed = "winrt"
 			n.bleAdvMode = "compact"
-			n.limited.Store(tc.limited)
 			var started []string
 			sends := 0
 			rejected := errors.New("dtcp: receiver rejected transfer (reject, previewOK=false)")

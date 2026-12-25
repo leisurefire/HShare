@@ -16,6 +16,7 @@ import (
 	"honshare/internal/ccmp"
 	"honshare/internal/dfile"
 	"honshare/internal/proto"
+	"honshare/internal/ui"
 	"honshare/internal/winrt"
 )
 
@@ -41,6 +42,14 @@ type p2pStarter interface {
 	StopP2P() error
 }
 
+// p2pGCConnector is optionally implemented by p2pStarter backends that can join
+// a peer's GO SoftAP as a Wi-Fi STA (PC-as-GC fallback when GO startup fails or
+// the peer requires GO role).
+type p2pGCConnector interface {
+	ConnectGC(ssid, passphrase string, freq int) (*winrt.P2pGCInfo, error)
+	DisconnectGC() error
+}
+
 type winrtP2PStarter struct {
 	b *winrt.Bridge
 }
@@ -49,6 +58,10 @@ func (w winrtP2PStarter) StartP2P(ssid, pass string) (*winrt.P2pInfo, error) {
 	return w.b.P2pStart(ssid, pass)
 }
 func (w winrtP2PStarter) StopP2P() error { return w.b.P2pStop() }
+func (w winrtP2PStarter) ConnectGC(ssid, pass string, freq int) (*winrt.P2pGCInfo, error) {
+	return w.b.P2pConnectGC(ssid, pass, 20000)
+}
+func (w winrtP2PStarter) DisconnectGC() error { return w.b.P2pDisconnectGC() }
 
 // BLEInfo returns the node's local BLE / WinRT / OEM driver status for CLI and Web UI display.
 func (n *Node) BLEInfo() map[string]any {
@@ -63,19 +76,25 @@ func (n *Node) BLEInfo() map[string]any {
 		"scan_status": n.bleScanStatus, "scan_error": n.bleScanError,
 		"discovery_note": n.discoveryNote,
 		"gatt_status":    n.bleGattStatus, "gatt_error": n.bleGattError, "publish_status": n.blePublishStatus, "slots": n.bleSlots,
-		"ble_summary":           n.bleSummary,
-		"bt_mac":                n.btMac,
-		"wifi_freq":             n.wifiFreq,
-		"adv_mode":              n.bleAdvMode,
-		"supplemental":          n.bleSupplemental,
-		"backend":               n.bleBackend,
-		"backend_used":          n.bleBackendUsed,
-		"stack":                 n.protocolStack,
-		"intel_ioctl_available": intelPlugin.available(n.radio),
-		"intel_ioctl_vendor":    n.radio.IntelIoctlVendor,
-		"intel_api_ver":         n.radio.IntelApiVer,
-		"realtek_dll_available": n.radio.RealtekDllAvailable,
-		"realtek_available":     realtekPlugin.available(n.radio),
+		"ble_summary":              n.bleSummary,
+		"bt_mac":                   n.btMac,
+		"wifi_freq":                n.wifiFreq,
+		"adv_mode":                 n.bleAdvMode,
+		"supplemental":             n.bleSupplemental,
+		"backend":                  n.bleBackend,
+		"backend_used":             n.bleBackendUsed,
+		"stack":                    n.protocolStack,
+		"intel_ioctl_available":    intelPlugin.available(n.radio),
+		"intel_ioctl_vendor":       n.radio.IntelIoctlVendor,
+		"intel_api_ver":            n.radio.IntelApiVer,
+		"realtek_ioctl_available":  realtekIoctlPlugin.available(n.radio),
+		"qualcomm_hci_available":   qualcommPlugin.available(n.radio),
+		"mediatek_ioctl_available": mediatekPlugin.available(n.radio),
+		"realtek_dll_available":    n.radio.RealtekDllAvailable,
+		"realtek_available":        realtekPlugin.available(n.radio),
+		"realtek_dll_path":         n.radio.RealtekDllPath,
+		"intel_pie_available":      n.radio.IntelPieAvailable,
+		"intel_pie_path":           n.radio.IntelPiePath,
 	}
 }
 
@@ -98,7 +117,7 @@ func (n *Node) startBLE() error {
 	if err := n.ensureRSAKey(); err != nil {
 		return fmt.Errorf("rsa keygen: %w", err)
 	}
-	b, err := winrt.Start(n.cfg.WinRTPath)
+	b, err := winrt.StartWithDrivers(n.cfg.WinRTPath, n.cfg.DriversDir)
 	if err != nil {
 		return err
 	}
@@ -130,7 +149,7 @@ func (n *Node) startBLE() error {
 				n.bleScanError = ""
 			}
 		}
-		if tag == "gatt" && (!n.invisible.Load() || n.limited.Load() || n.stopUnconfirmed.Load()) {
+		if tag == "gatt" && (!n.invisible.Load() || n.stopUnconfirmed.Load()) {
 			n.bleGattStatus = status
 			n.bleGattError = ""
 			if reason != "" && reason != "Success" {
@@ -181,9 +200,9 @@ func (n *Node) startBLE() error {
 		n.emit("error", "", "ble scan start failed: "+err.Error(), nil)
 	}
 
-	n.emit("log", "", fmt.Sprintf("BLE ready: backend=%s(used=%v) stack=%s mode=%s summary=%s bt=%s freq=%dMHz intel_ioctl=%v(%s v%d) adv=%v",
+	n.emit("log", "", fmt.Sprintf("BLE ready: backend=%s(used=%v) stack=%s mode=%s summary=%s bt=%s freq=%dMHz adapter=%s adv=%v",
 		backend, advRes["backend_used"], stack, mode, n.bleSummary, info.BtMac, n.wifiFreq,
-		info.IntelIoctlAvailable, info.IntelIoctlVendor, info.IntelApiVer, advRes), advRes)
+		info.RadioVendor, advRes), advRes)
 	return nil
 }
 
@@ -196,8 +215,8 @@ func (n *Node) SetBLEAdvMode(mode string) (map[string]any, error) {
 	return n.SetBLEConfig(backend, mode, stack)
 }
 
-// SetBLEConfig switches the BLE advertising backend ("winrt", "intel-ioctl", "realtek-dll", "auto-oem"),
-// WinRT adv mode, and protocol stack ("dual", "honor", "huawei") live.
+// SetBLEConfig switches the BLE advertising backend ("winrt", "intel-ioctl", "realtek-ioctl",
+// "qualcomm-hci", "mediatek-ioctl", "realtek-dll", "auto-oem"), WinRT adv mode, and protocol stack live.
 func (n *Node) SetBLEConfig(backend, mode, stack string) (map[string]any, error) {
 	n.bleMu.Lock()
 	b := n.bridge
@@ -219,9 +238,9 @@ func (n *Node) SetBLEConfig(backend, mode, stack string) (map[string]any, error)
 		backend = "winrt"
 	}
 	switch backend {
-	case "winrt", "intel-ioctl", "realtek-dll", "auto-oem":
+	case "winrt", "intel-ioctl", "realtek-ioctl", "qualcomm-hci", "mediatek-ioctl", "realtek-dll", "auto-oem":
 	default:
-		return nil, fmt.Errorf("unknown ble backend %q (valid: winrt, intel-ioctl, realtek-dll, auto-oem)", backend)
+		return nil, fmt.Errorf("unknown ble backend %q (valid: winrt, intel-ioctl, realtek-ioctl, qualcomm-hci, mediatek-ioctl, realtek-dll, auto-oem)", backend)
 	}
 
 	mode = strings.ToLower(strings.TrimSpace(mode))
@@ -274,7 +293,7 @@ func (n *Node) SetBLEConfig(backend, mode, stack string) (map[string]any, error)
 	secMfg1F, secSvc2F := proto.EncodeBLESecureAdv(pubDER, n.bleSummary)
 	secMfg1E := proto.EncodeBLESecure1E(pubDER)
 
-	// Build coordinated multi-adv slots for OEM drivers (Intel IOCTL / Realtek DLL),
+	// Build coordinated multi-adv slots for all supported multi-advertising drivers,
 	// covering both HONOR Share and Huawei Share 3-slot advertising layouts.
 	var oemSlots []winrt.AdvSlot
 	switch stack {
@@ -348,6 +367,7 @@ func (n *Node) SetBLEConfig(backend, mode, stack string) (map[string]any, error)
 	req := winrt.AdvStartReq{
 		Backend:       backend,
 		RealtekDll:    n.cfg.RealtekDLL,
+		DriversDir:    n.cfg.DriversDir,
 		Slots:         oemSlots,
 		IntervalUnits: 0x50, // 50ms legacy ADV_IND interval for instant phone discovery
 		MfgCompany:    int(proto.BLECompanyHuawei),
@@ -358,10 +378,6 @@ func (n *Node) SetBLEConfig(backend, mode, stack string) (map[string]any, error)
 	}
 
 	switch mode {
-	case "known-intel":
-		if err := restrictIntel(&req); err != nil {
-			return nil, err
-		}
 	case "compact":
 		// Low-resource WinRT: one legacy manufacturer packet with the
 		// real short name and a small, separately connectable FE35 service.
@@ -474,7 +490,7 @@ func (n *Node) SetBLEConfig(backend, mode, stack string) (map[string]any, error)
 		}
 	}
 	n.bleSlots = 0
-	for _, key := range []string{"intel_slots", "realtek_slots"} {
+	for _, key := range []string{"intel_slots", "realtek_slots", "qualcomm_slots", "mediatek_slots"} {
 		if list, ok := res[key].([]any); ok {
 			n.bleSlots = len(list)
 		}
@@ -655,7 +671,7 @@ func (n *Node) onBLEAdv(ev winrt.BLEAdvEvent) {
 // ------------------------------------------------------------------ Phone -> PC (Incoming BLE GATT Server)
 
 func (n *Node) onBLEGattServerConn(st *winrt.GattStream) {
-	if n.invisible.Load() && !n.limited.Load() || n.phonePaused.Load() {
+	if n.invisible.Load() || n.phonePaused.Load() {
 		_ = st.Close()
 		return
 	}
@@ -675,7 +691,7 @@ func (n *Node) onBLEGattServerConn(st *winrt.GattStream) {
 	}
 	n.p2pWaitMu.Unlock()
 
-	n.emit("stage", "", "接收 · 手机已发起蓝牙连接", nil)
+	n.emit("stage", "", ui.Text("接收 · 手机已发起蓝牙连接", "Receiving · Phone initiated a Bluetooth connection"), nil)
 	n.emit("log", "", fmt.Sprintf("BLE GATT server connection from %s (mtu=%d)", st.ID(), st.MTU()), nil)
 	if err := n.runBLEIncomingSession(st, winrtP2PStarter{b: b}); err != nil {
 		n.emit("error", "", "BLE incoming session: "+err.Error(), nil)
@@ -718,8 +734,8 @@ func (n *Node) runBLEIncomingSession(bleStream io.ReadWriteCloser, p2p p2pStarte
 
 	n.p2pMu.Lock()
 	defer n.p2pMu.Unlock()
-	if n.invisible.Load() && !n.limited.Load() || n.phonePaused.Load() {
-		return errors.New("已切换到局域网分享")
+	if n.invisible.Load() || n.phonePaused.Load() {
+		return errors.New(ui.Text("直连接收已关闭", "Direct reception is disabled."))
 	}
 
 	bleCCMP, err := ccmp.NewSession(bleStream, ccmp.SessionConfig{
@@ -735,14 +751,11 @@ func (n *Node) runBLEIncomingSession(bleStream io.ReadWriteCloser, p2p p2pStarte
 	if err := bleCCMP.HandshakeResponder(); err != nil {
 		return fmt.Errorf("ble ccmp responder handshake: %w", err)
 	}
-	if !n.permitSender(bleCCMP.PeerPubDER) {
-		return errors.New("此蓝牙设备没有成功发送记录")
-	}
 	peerHash := ""
 	if dh := proto.BLEDeviceHash(bleCCMP.PeerPubDER); len(dh) == 20 {
 		peerHash = strings.ToUpper(hex.EncodeToString(dh))
 	}
-	n.emit("stage", "", "接收 · 蓝牙握手完成", nil)
+	n.emit("stage", "", ui.Text("接收 · 蓝牙握手完成", "Receiving · Bluetooth connected"), nil)
 	n.emit("log", bleCCMP.PeerSummary, fmt.Sprintf("BLE CCMP handshake OK (peer=%s ver=%d hash=%s)", bleCCMP.PeerSummary, bleCCMP.PeerVersion, peerHash), nil)
 
 	// Wait for peer's CMD_DATA_CHANNEL_NEGOTIATION_REQ (mod=4, cmd=1).
@@ -792,68 +805,100 @@ func (n *Node) runBLEIncomingSession(bleStream io.ReadWriteCloser, p2p p2pStarte
 	n.emit("log", bleCCMP.PeerSummary, fmt.Sprintf("BLE NegoReq biz=%d/%d ch=%d go=%v gc=%v 5g=%v apFreq=%d bleSum=%s peerHuawei=%v(known=%v name=%q)",
 		ab.BusinessID, ab.BusinessType, ab.ReqChannel, ab.CanBeGO, ab.CanBeGC, ab.Supports5G, ab.APFreq, ab.PeerBLESummary, ab.PeerIsHuawei, knownHuawei, knownName), nil)
 
-	// Start Wi-Fi Direct Legacy AP GO and P2P CCMP TCP listener.
-	p2pInfo, err := p2p.StartP2P("", "")
-	if err != nil {
-		return fmt.Errorf("start p2p go: %w", err)
-	}
-	defer func() { _ = p2p.StopP2P() }()
-
-	p2pLn, err := listenP2PTCP(p2pInfo.GoIP)
-	if err != nil {
-		return fmt.Errorf("listen p2p tcp: %w", err)
-	}
-	defer p2pLn.Close()
-	p2pPort := p2pLn.Addr().(*net.TCPAddr).Port
-
-	n.emit("log", bleCCMP.PeerSummary, fmt.Sprintf("Wi-Fi Direct GO started: ssid=%s ip=%s port=%d freq=%d huawei=%v",
-		p2pInfo.SSID, p2pInfo.GoIP, p2pPort, p2pInfo.Freq, ab.PeerIsHuawei), nil)
-
-	// Send P2P credentials over BLE CCMP.
-	if ab.PeerIsHuawei {
-		gcInfo := ccmp.FormatGcInfoHuawei(p2pInfo.GoIP, p2pInfo.SSID, p2pInfo.P2pMac, p2pInfo.Passphrase, p2pInfo.Freq, p2pPort)
-		n.emit("log", bleCCMP.PeerSummary, fmt.Sprintf("BLE send GcInfo(huawei): ip=%s ssid=%s mac=%s freq=%d port=%d",
-			p2pInfo.GoIP, p2pInfo.SSID, p2pInfo.P2pMac, p2pInfo.Freq, p2pPort), nil)
-		if err := bleCCMP.Send(ccmp.ModWifiP2p, ccmp.EncodeP2pCmd(ccmp.P2pCmdSendGcInfo, gcInfo)); err != nil {
-			return fmt.Errorf("ble send gc info (huawei): %w", err)
-		}
-	} else {
-		if err := bleCCMP.Send(ccmp.ModResource, ccmp.EncodeNegoResp(ab.ReqChannel, 1, uint32(p2pInfo.Freq))); err != nil {
-			return fmt.Errorf("ble send nego resp (honor): %w", err)
-		}
-		gcInfo := ccmp.FormatGcInfoHonor(p2pInfo.GoIP, p2pInfo.SSID, p2pInfo.P2pMac, p2pInfo.Passphrase, p2pInfo.Freq, p2pPort)
-		if err := bleCCMP.Send(ccmp.ModWifiP2p, ccmp.EncodeP2pCmd(ccmp.P2pCmdSendGcInfo, gcInfo)); err != nil {
-			return fmt.Errorf("ble send gc info (honor): %w", err)
-		}
-	}
-
-	// Pump/log any follow-up BLE CCMP messages (e.g. KeepAlive/BtMac/ReqJoinIn) while phone joins SoftAP.
-	blePumpDone := make(chan struct{})
-	go func() {
-		defer close(blePumpDone)
-		for {
-			mod, pt, rerr := bleCCMP.Recv()
-			if rerr != nil {
-				return
+	// Start Wi-Fi Direct Legacy AP GO (or fall back to PC-as-GC when GO fails or peer requires GO).
+	var (
+		p2pConn     net.Conn
+		localBindIP string
+		p2pCleanup  func()
+	)
+	gcConn, hasGC := p2p.(p2pGCConnector)
+	wantGC := hasGC && !ab.CanBeGC && ab.CanBeGO
+	var p2pInfo *winrt.P2pInfo
+	if !wantGC {
+		p2pInfo, err = p2p.StartP2P("", "")
+		if err != nil {
+			if hasGC && ab.CanBeGO {
+				n.emit("log", bleCCMP.PeerSummary, fmt.Sprintf("P2P GO start failed (%v); falling back to PC-as-GC role", err), nil)
+				wantGC = true
+			} else {
+				return fmt.Errorf("start p2p go: %w", err)
 			}
-			n.emit("log", bleCCMP.PeerSummary, fmt.Sprintf("BLE CCMP post-gc mod=%d hex=%x", mod, pt), nil)
 		}
-	}()
+	}
 
-	// Accept P2P TCP connection from phone (give phone time to join SoftAP + DHCP).
-	n.p2pWaitMu.Lock()
-	n.p2pWaitLn = p2pLn
-	n.p2pWaitMu.Unlock()
-	p2pConn, err := acceptWithTimeout(p2pLn, 30*time.Second)
-	n.p2pWaitMu.Lock()
-	if n.p2pWaitLn == p2pLn {
-		n.p2pWaitLn = nil
+	if wantGC {
+		conn, _, locIP, cleanup, gerr := n.connectAsP2PGC(bleStream, bleCCMP, gcConn, ab)
+		if gerr != nil {
+			return fmt.Errorf("p2p gc fallback: %w", gerr)
+		}
+		p2pConn = conn
+		localBindIP = locIP
+		p2pCleanup = cleanup
+	} else {
+		p2pCleanup = func() { _ = p2p.StopP2P() }
+		p2pLn, err := listenP2PTCP(p2pInfo.GoIP)
+		if err != nil {
+			p2pCleanup()
+			return fmt.Errorf("listen p2p tcp: %w", err)
+		}
+		defer p2pLn.Close()
+		p2pPort := p2pLn.Addr().(*net.TCPAddr).Port
+		localBindIP = p2pInfo.GoIP
+
+		n.emit("log", bleCCMP.PeerSummary, fmt.Sprintf("Wi-Fi Direct GO started: ssid=%s ip=%s port=%d freq=%d transport=%s huawei=%v",
+			p2pInfo.SSID, p2pInfo.GoIP, p2pPort, p2pInfo.Freq, p2pInfo.Transport, ab.PeerIsHuawei), nil)
+
+		// Send P2P credentials over BLE CCMP.
+		if ab.PeerIsHuawei {
+			gcInfo := ccmp.FormatGcInfoHuawei(p2pInfo.GoIP, p2pInfo.SSID, p2pInfo.P2pMac, p2pInfo.Passphrase, p2pInfo.Freq, p2pPort)
+			n.emit("log", bleCCMP.PeerSummary, fmt.Sprintf("BLE send GcInfo(huawei): ip=%s ssid=%s mac=%s freq=%d port=%d",
+				p2pInfo.GoIP, p2pInfo.SSID, p2pInfo.P2pMac, p2pInfo.Freq, p2pPort), nil)
+			if err := bleCCMP.Send(ccmp.ModWifiP2p, ccmp.EncodeP2pCmd(ccmp.P2pCmdSendGcInfo, gcInfo)); err != nil {
+				p2pCleanup()
+				return fmt.Errorf("ble send gc info (huawei): %w", err)
+			}
+		} else {
+			if err := bleCCMP.Send(ccmp.ModResource, ccmp.EncodeNegoResp(ab.ReqChannel, ccmp.P2pRoleGO, uint32(p2pInfo.Freq))); err != nil {
+				p2pCleanup()
+				return fmt.Errorf("ble send nego resp (honor): %w", err)
+			}
+			gcInfo := ccmp.FormatGcInfoHonor(p2pInfo.GoIP, p2pInfo.SSID, p2pInfo.P2pMac, p2pInfo.Passphrase, p2pInfo.Freq, p2pPort)
+			if err := bleCCMP.Send(ccmp.ModWifiP2p, ccmp.EncodeP2pCmd(ccmp.P2pCmdSendGcInfo, gcInfo)); err != nil {
+				p2pCleanup()
+				return fmt.Errorf("ble send gc info (honor): %w", err)
+			}
+		}
+
+		// Pump/log any follow-up BLE CCMP messages (e.g. KeepAlive/BtMac/ReqJoinIn) while phone joins SoftAP.
+		blePumpDone := make(chan struct{})
+		go func() {
+			defer close(blePumpDone)
+			for {
+				mod, pt, rerr := bleCCMP.Recv()
+				if rerr != nil {
+					return
+				}
+				n.emit("log", bleCCMP.PeerSummary, fmt.Sprintf("BLE CCMP post-gc mod=%d hex=%x", mod, pt), nil)
+			}
+		}()
+
+		// Accept P2P TCP connection from phone (give phone time to join SoftAP + DHCP).
+		n.p2pWaitMu.Lock()
+		n.p2pWaitLn = p2pLn
+		n.p2pWaitMu.Unlock()
+		p2pConn, err = acceptWithTimeout(p2pLn, 30*time.Second)
+		n.p2pWaitMu.Lock()
+		if n.p2pWaitLn == p2pLn {
+			n.p2pWaitLn = nil
+		}
+		n.p2pWaitMu.Unlock()
+		if err != nil {
+			p2pCleanup()
+			return fmt.Errorf("accept p2p tcp: %w", err)
+		}
+		_ = p2pLn.Close()
 	}
-	n.p2pWaitMu.Unlock()
-	if err != nil {
-		return fmt.Errorf("accept p2p tcp: %w", err)
-	}
-	_ = p2pLn.Close()
+	defer p2pCleanup()
 	defer p2pConn.Close()
 	enableTCPKeepAlive(p2pConn)
 
@@ -871,13 +916,13 @@ func (n *Node) runBLEIncomingSession(bleStream io.ReadWriteCloser, p2p p2pStarte
 		return fmt.Errorf("p2p ccmp responder handshake: %w", err)
 	}
 	_ = p2pConn.SetDeadline(time.Time{})
-	n.emit("stage", "", "接收 · Wi-Fi 直连已建立", nil)
+	n.emit("stage", "", ui.Text("接收 · ", "Receiving · ")+connectionStage(wantGC, p2pInfo), nil)
 	n.emit("log", p2pCCMP.PeerSummary, fmt.Sprintf("P2P TCP CCMP ready from %s", p2pConn.RemoteAddr().String()), nil)
 
-	return n.serveP2PIncomingDTCP(p2pCCMP, p2pConn, p2pInfo.GoIP, bleCCMP.PeerPubDER)
+	return n.serveP2PIncomingDTCP(p2pCCMP, p2pConn, localBindIP)
 }
 
-func (n *Node) serveP2PIncomingDTCP(p2pCCMP *ccmp.Session, p2pConn net.Conn, goIP string, senderKey []byte) error {
+func (n *Node) serveP2PIncomingDTCP(p2pCCMP *ccmp.Session, p2pConn net.Conn, goIP string) error {
 	ctx, cancel := context.WithCancel(context.Background())
 
 	previewCh := make(chan *proto.DTCPPreview, 1)
@@ -989,7 +1034,7 @@ func (n *Node) serveP2PIncomingDTCP(p2pCCMP *ccmp.Session, p2pConn net.Conn, goI
 					go func(l net.Listener) {
 						defer wg.Done()
 						defer l.Close()
-						err := n.handleP2PDTCPCmdReceiver(ctx, l, p2pCCMP.PeerSummary, previewCh, senderKey)
+						err := n.handleP2PDTCPCmdReceiver(ctx, l, p2pCCMP.PeerSummary, previewCh)
 						select {
 						case dtcpDone <- err:
 						default:
@@ -1033,7 +1078,7 @@ func (n *Node) handleP2PDTCPDataReceiver(ctx context.Context, ln net.Listener, p
 		n.emit("error", "", "DTCP:Data read preview: "+err.Error(), nil)
 		return
 	}
-	n.emit("stage", "", "接收 · 已收到文件预览", nil)
+	n.emit("stage", "", ui.Text("接收 · 已收到文件预览", "Receiving · File preview received"), nil)
 	n.emit("log", "", fmt.Sprintf("DTCP:Data preview OK: sender=%q type=%d total=%d files=%d thumbs=%d",
 		preview.SenderName, preview.PreviewType, preview.TotalSize, len(preview.Files), len(preview.Thumbnails)), nil)
 	// Reply empty header image (0x00000000) immediately as expected by Huawei/HONOR DTCP.
@@ -1070,7 +1115,7 @@ func (n *Node) handleP2PDTCPDataReceiver(ctx context.Context, ln net.Listener, p
 	}
 }
 
-func (n *Node) handleP2PDTCPCmdReceiver(ctx context.Context, ln net.Listener, peerSummary string, previewCh <-chan *proto.DTCPPreview, senderKey []byte) error {
+func (n *Node) handleP2PDTCPCmdReceiver(ctx context.Context, ln net.Listener, peerSummary string, previewCh <-chan *proto.DTCPPreview) error {
 	c, err := acceptWithTimeout(ln, 20*time.Second)
 	if err != nil {
 		return fmt.Errorf("accept DTCP:Cmd: %w", err)
@@ -1325,9 +1370,6 @@ func (n *Node) handleP2PDTCPCmdReceiver(ctx context.Context, ln net.Listener, pe
 					}
 				}
 			})
-			if len(names) == expectedFiles && expectedFiles > 0 {
-				n.rememberSender(senderKey)
-			}
 			n.emit("done", peerSummary, fmt.Sprintf("received %d file(s): %s", len(names), strings.Join(names, ", ")),
 				map[string]any{"id": taskID, "files": names, "bytes": doneBytes, "session": st.Session})
 		}
@@ -1375,7 +1417,7 @@ func (n *Node) sendBLEFiles(d proto.DeviceInfo, taskID string, metas []proto.Fil
 	defer func() { n.rearm(b) }()
 
 	err := n.withSendProfile(n.SetBLEConfig, func() error {
-		n.emit("stage", "", "发送 · 正在连接手机蓝牙", nil)
+		n.emit("stage", "", ui.Text("发送 · 正在连接手机蓝牙", "Sending · Connecting via Bluetooth"), nil)
 		gattStream, err := b.GattClientConnect(d.BLEAddr, d.BLEAddrType, 15000)
 		if err != nil {
 			return fmt.Errorf("BLE GATT connect: %w", err)
@@ -1435,7 +1477,7 @@ func (n *Node) runBLEOutgoingSession(
 	if err := bleCCMP.HandshakeInitiator(); err != nil {
 		return fmt.Errorf("ble ccmp initiator handshake: %w", err)
 	}
-	n.emit("stage", "", "发送 · 蓝牙握手完成", nil)
+	n.emit("stage", "", ui.Text("发送 · 蓝牙握手完成", "Sending · Bluetooth connected"), nil)
 	n.emit("log", d.Summary, fmt.Sprintf("BLE GATT CCMP connected to %s (peer=%s)", d.Nickname, bleCCMP.PeerSummary), nil)
 
 	// 2. Send PC summary (mod=33, cmd=9) as observed in real HONOR PC -> Mate 60 Pro capture.
@@ -1467,46 +1509,76 @@ func (n *Node) runBLEOutgoingSession(
 	}
 	isHuawei := ab.PeerIsHuawei || d.IsHuawei
 
-	// 4. Start Wi-Fi Direct Legacy AP GO and P2P CCMP TCP listener.
-	p2pInfo, err := p2p.StartP2P("", "")
-	if err != nil {
-		return fmt.Errorf("start p2p go: %w", err)
-	}
-	defer func() { _ = p2p.StopP2P() }()
-
-	p2pLn, err := listenP2PTCP(p2pInfo.GoIP)
-	if err != nil {
-		return fmt.Errorf("listen p2p tcp: %w", err)
-	}
-	defer p2pLn.Close()
-	p2pPort := p2pLn.Addr().(*net.TCPAddr).Port
-
-	// 5. Send GO credentials to phone over BLE CCMP.
-	if isHuawei {
-		gcInfo := ccmp.FormatGcInfoHuawei(p2pInfo.GoIP, p2pInfo.SSID, p2pInfo.P2pMac, p2pInfo.Passphrase, p2pInfo.Freq, p2pPort)
-		if err := bleCCMP.Send(ccmp.ModWifiP2p, ccmp.EncodeP2pCmd(ccmp.P2pCmdSendGcInfo, gcInfo)); err != nil {
-			return fmt.Errorf("ble send gc info: %w", err)
+	// 4. Start Wi-Fi Direct Legacy AP GO (or fall back to PC-as-GC when GO fails or peer requires GO).
+	var (
+		p2pConn    net.Conn
+		phoneIP    string
+		p2pCleanup func()
+	)
+	gcConn, hasGC := p2p.(p2pGCConnector)
+	wantGC := hasGC && !ab.CanBeGC && ab.CanBeGO
+	var p2pInfo *winrt.P2pInfo
+	if !wantGC {
+		p2pInfo, err = p2p.StartP2P("", "")
+		if err != nil {
+			if hasGC && ab.CanBeGO {
+				n.emit("log", d.Summary, fmt.Sprintf("P2P GO start failed (%v); falling back to PC-as-GC role", err), nil)
+				wantGC = true
+			} else {
+				return fmt.Errorf("start p2p go: %w", err)
+			}
 		}
+	}
+
+	if wantGC {
+		conn, goIP, _, cleanup, gerr := n.connectAsP2PGC(bleStream, bleCCMP, gcConn, ab)
+		if gerr != nil {
+			return fmt.Errorf("p2p gc fallback: %w", gerr)
+		}
+		p2pConn = conn
+		phoneIP = goIP
+		p2pCleanup = cleanup
 	} else {
-		if err := bleCCMP.Send(ccmp.ModResource, ccmp.EncodeNegoResp(ab.ReqChannel, 1, uint32(p2pInfo.Freq))); err != nil {
-			return fmt.Errorf("ble send nego resp: %w", err)
+		p2pCleanup = func() { _ = p2p.StopP2P() }
+		p2pLn, err := listenP2PTCP(p2pInfo.GoIP)
+		if err != nil {
+			p2pCleanup()
+			return fmt.Errorf("listen p2p tcp: %w", err)
 		}
-		gcInfo := ccmp.FormatGcInfoHonor(p2pInfo.GoIP, p2pInfo.SSID, p2pInfo.P2pMac, p2pInfo.Passphrase, p2pInfo.Freq, p2pPort)
-		if err := bleCCMP.Send(ccmp.ModWifiP2p, ccmp.EncodeP2pCmd(ccmp.P2pCmdSendGcInfo, gcInfo)); err != nil {
-			return fmt.Errorf("ble send gc info (honor): %w", err)
-		}
-	}
+		defer p2pLn.Close()
+		p2pPort := p2pLn.Addr().(*net.TCPAddr).Port
 
-	// 6. Accept P2P TCP connection from phone and run P2P CCMP Initiator handshake.
-	p2pConn, err := acceptWithTimeout(p2pLn, 30*time.Second)
-	if err != nil {
-		return fmt.Errorf("accept p2p tcp from phone: %w", err)
+		// 5. Send GO credentials to phone over BLE CCMP.
+		if isHuawei {
+			gcInfo := ccmp.FormatGcInfoHuawei(p2pInfo.GoIP, p2pInfo.SSID, p2pInfo.P2pMac, p2pInfo.Passphrase, p2pInfo.Freq, p2pPort)
+			if err := bleCCMP.Send(ccmp.ModWifiP2p, ccmp.EncodeP2pCmd(ccmp.P2pCmdSendGcInfo, gcInfo)); err != nil {
+				p2pCleanup()
+				return fmt.Errorf("ble send gc info: %w", err)
+			}
+		} else {
+			if err := bleCCMP.Send(ccmp.ModResource, ccmp.EncodeNegoResp(ab.ReqChannel, ccmp.P2pRoleGO, uint32(p2pInfo.Freq))); err != nil {
+				p2pCleanup()
+				return fmt.Errorf("ble send nego resp: %w", err)
+			}
+			gcInfo := ccmp.FormatGcInfoHonor(p2pInfo.GoIP, p2pInfo.SSID, p2pInfo.P2pMac, p2pInfo.Passphrase, p2pInfo.Freq, p2pPort)
+			if err := bleCCMP.Send(ccmp.ModWifiP2p, ccmp.EncodeP2pCmd(ccmp.P2pCmdSendGcInfo, gcInfo)); err != nil {
+				p2pCleanup()
+				return fmt.Errorf("ble send gc info (honor): %w", err)
+			}
+		}
+
+		// 6. Accept P2P TCP connection from phone.
+		p2pConn, err = acceptWithTimeout(p2pLn, 30*time.Second)
+		if err != nil {
+			p2pCleanup()
+			return fmt.Errorf("accept p2p tcp from phone: %w", err)
+		}
+		_ = p2pLn.Close()
+		phoneIP = p2pConn.RemoteAddr().(*net.TCPAddr).IP.String()
 	}
-	_ = p2pLn.Close()
+	defer p2pCleanup()
 	defer p2pConn.Close()
 	enableTCPKeepAlive(p2pConn)
-
-	phoneIP := p2pConn.RemoteAddr().(*net.TCPAddr).IP.String()
 	p2pCCMP, err := ccmp.NewSession(p2pConn, ccmp.SessionConfig{
 		LocalSummary: n.bleSummary,
 		LocalBtMac:   n.btMac,
@@ -1524,13 +1596,15 @@ func (n *Node) runBLEOutgoingSession(
 	// Disconnect BLE GATT once P2P CCMP is established (matches real HONOR PC behavior).
 	closeBLE()
 
-	n.emit("stage", "", "发送 · Wi-Fi 直连已建立", nil)
+	n.emit("stage", "", ui.Text("发送 · ", "Sending · ")+connectionStage(wantGC, p2pInfo), nil)
 	// 7. Request DTCP:Cmd port on phone and connect.
 	cmdPort, err := requestRemoteSocket(p2pCCMP, p2pConn, "DTCP:Cmd")
 	if err != nil {
 		return fmt.Errorf("create DTCP:Cmd: %w", err)
 	}
-	cmdConn, err := net.DialTimeout("tcp4", net.JoinHostPort(phoneIP, fmt.Sprint(cmdPort)), 10*time.Second)
+	localIP := p2pConn.LocalAddr().(*net.TCPAddr).IP
+	dialer := net.Dialer{LocalAddr: &net.TCPAddr{IP: localIP}, Timeout: 10 * time.Second}
+	cmdConn, err := dialer.Dial("tcp4", net.JoinHostPort(phoneIP, fmt.Sprint(cmdPort)))
 	if err != nil {
 		return fmt.Errorf("dial DTCP:Cmd %s:%d: %w", phoneIP, cmdPort, err)
 	}
@@ -1556,7 +1630,7 @@ func (n *Node) runBLEOutgoingSession(
 			if err != nil {
 				return fmt.Errorf("create DTCP:Data: %w", err)
 			}
-			dc, err := net.DialTimeout("tcp4", net.JoinHostPort(phoneIP, fmt.Sprint(dataPort)), 10*time.Second)
+			dc, err := dialer.Dial("tcp4", net.JoinHostPort(phoneIP, fmt.Sprint(dataPort)))
 			if err != nil {
 				return fmt.Errorf("dial DTCP:Data %s:%d: %w", phoneIP, dataPort, err)
 			}
@@ -1570,7 +1644,7 @@ func (n *Node) runBLEOutgoingSession(
 				_, _ = proto.ReadDTCPHeaderImage(dc)
 			}()
 
-			n.emit("stage", "", "发送 · 正在发送文件预览", nil)
+			n.emit("stage", "", ui.Text("发送 · 正在发送文件预览", "Sending · Sending file preview"), nil)
 			preview := proto.NewFilePreview(wireSess, n.Info().BtName, previewFiles)
 			_ = dc.SetWriteDeadline(time.Now().Add(10 * time.Second))
 			if err := proto.WriteDTCPPreview(dc, preview); err != nil {
@@ -1583,15 +1657,15 @@ func (n *Node) runBLEOutgoingSession(
 			return nil
 		},
 		OnPreviewOK: func() {
-			n.emit("stage", "", "发送 · 手机已确认预览，等待接收", nil)
+			n.emit("stage", "", ui.Text("发送 · 手机已确认预览，等待接收", "Sending · Preview confirmed, waiting for acceptance"), nil)
 		},
 		OnConfirm: func() {
 			n.updateTask(taskID, func(t *TaskInfo) { t.State = "running" })
 			n.emit("accept", d.Summary, "receiver accepted transfer", taskID)
 		},
 		OnSendDFile: func() error {
-			n.emit("stage", "", "发送 · 手机已接受，正在传输文件", nil)
-			cli, err := dfile.NewClient(net.JoinHostPort(phoneIP, fmt.Sprint(dfilePort)), 1)
+			n.emit("stage", "", ui.Text("发送 · 手机已接受，正在传输文件", "Sending · Accepted, transferring files"), nil)
+			cli, err := dfile.NewClientFrom(net.JoinHostPort(phoneIP, fmt.Sprint(dfilePort)), 1, localIP)
 			if err != nil {
 				return err
 			}
@@ -1613,6 +1687,113 @@ func (n *Node) runBLEOutgoingSession(
 	// Best-effort clean P2P disconnect notification.
 	_ = p2pCCMP.Send(ccmp.ModWifiP2p, ccmp.EncodeP2pCmd(ccmp.P2pCmdDisconnectReq, ""))
 	return nil
+}
+
+// connectAsP2PGC negotiates PC-as-GC role (role=2) over BLE CCMP, receives the
+// peer's GO SoftAP credentials, connects Windows WLAN STA via the bridge, and
+// dials the peer's P2P CCMP TCP port.
+func (n *Node) connectAsP2PGC(
+	bleStream io.ReadWriteCloser,
+	bleCCMP *ccmp.Session,
+	gcConn p2pGCConnector,
+	ab *ccmp.P2pAbility,
+) (net.Conn, string, string, func(), error) {
+	if err := bleCCMP.Send(ccmp.ModResource, ccmp.EncodeNegoResp(ab.ReqChannel, ccmp.P2pRoleGC, uint32(n.wifiFreq))); err != nil {
+		return nil, "", "", nil, fmt.Errorf("ble send nego resp (gc): %w", err)
+	}
+	gcInfo, err := waitPeerGcInfo(bleStream, bleCCMP, 20*time.Second)
+	if err != nil {
+		return nil, "", "", nil, fmt.Errorf("wait peer gc info: %w", err)
+	}
+	n.emit("log", bleCCMP.PeerSummary, fmt.Sprintf("Peer GO credentials received: ssid=%s go=%s:%d freq=%d",
+		gcInfo.SSID, gcInfo.GoIP, gcInfo.TCPPort, gcInfo.Freq), nil)
+
+	gcRes, err := gcConn.ConnectGC(gcInfo.SSID, gcInfo.Passphrase, gcInfo.Freq)
+	if err != nil {
+		return nil, "", "", nil, fmt.Errorf("connect wlan gc %q: %w", gcInfo.SSID, err)
+	}
+	cleanup := func() { _ = gcConn.DisconnectGC() }
+
+	localIP := ""
+	if gcRes != nil {
+		localIP = gcRes.LocalIP
+	}
+	local, remote := net.ParseIP(localIP).To4(), net.ParseIP(gcInfo.GoIP).To4()
+	if !onGCNetwork(local, remote) {
+		cleanup()
+		return nil, "", "", nil, fmt.Errorf("invalid Wi-Fi Direct GC route %q to %q", localIP, gcInfo.GoIP)
+	}
+	dialer := net.Dialer{Timeout: 4 * time.Second, LocalAddr: &net.TCPAddr{IP: local}}
+	targetAddr := net.JoinHostPort(gcInfo.GoIP, fmt.Sprint(gcInfo.TCPPort))
+	var conn net.Conn
+	var dialErr error
+	for attempt := 0; attempt < 4; attempt++ {
+		if attempt > 0 {
+			time.Sleep(400 * time.Millisecond)
+		}
+		conn, dialErr = dialer.Dial("tcp4", targetAddr)
+		if dialErr == nil {
+			break
+		}
+	}
+	if dialErr != nil {
+		cleanup()
+		return nil, "", "", nil, fmt.Errorf("dial peer go %s: %w", targetAddr, dialErr)
+	}
+	n.emit("log", bleCCMP.PeerSummary, fmt.Sprintf("Wi-Fi Direct GC connected: ssid=%s go=%s local=%s",
+		gcInfo.SSID, targetAddr, localIP), nil)
+	return conn, gcInfo.GoIP, localIP, cleanup, nil
+}
+
+func connectionStage(client bool, info *winrt.P2pInfo) string {
+	if client {
+		return ui.Text("已连接手机的直连网络", "Connected to the phone’s Wi-Fi Direct network")
+	}
+	if info != nil && info.Transport == "hotspot" {
+		return ui.Text("手机已连接临时热点", "Phone connected to the temporary hotspot")
+	}
+	return ui.Text("WLAN 直连已建立", "Wi-Fi Direct connected")
+}
+
+// A peer-provided address must be on the WLAN we just joined.
+func onGCNetwork(local, remote net.IP) bool {
+	if local == nil || remote == nil {
+		return false
+	}
+	if local.IsLoopback() {
+		return remote.IsLoopback()
+	}
+	if !remote.IsGlobalUnicast() || remote.Equal(local) {
+		return false
+	}
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return false
+	}
+	for _, addr := range addrs {
+		if network, ok := addr.(*net.IPNet); ok && network.IP.Equal(local) && network.Contains(remote) {
+			return true
+		}
+	}
+	return false
+}
+
+func waitPeerGcInfo(bleStream io.ReadWriteCloser, bleCCMP *ccmp.Session, timeout time.Duration) (*ccmp.GcInfo, error) {
+	setStreamReadDeadline(bleStream, timeout)
+	defer setStreamReadDeadline(bleStream, 0)
+	for i := 0; i < 12; i++ {
+		mod, pt, err := bleCCMP.Recv()
+		if err != nil {
+			return nil, err
+		}
+		if mod == ccmp.ModWifiP2p {
+			cmd, text, err := ccmp.ParseP2pCmd(pt)
+			if err == nil && cmd == ccmp.P2pCmdSendGcInfo {
+				return ccmp.ParseGcInfo(text)
+			}
+		}
+	}
+	return nil, errors.New("timeout waiting for peer GO credentials")
 }
 
 func requestRemoteSocket(sess *ccmp.Session, conn net.Conn, tag string) (uint32, error) {

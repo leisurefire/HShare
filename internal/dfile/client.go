@@ -27,7 +27,16 @@ type Client struct {
 
 // NewClient dials addr (udp) under the given session (transId).
 func NewClient(addr string, session uint16) (*Client, error) {
-	c, err := net.DialTimeout("udp", addr, 3*time.Second)
+	return NewClientFrom(addr, session, nil)
+}
+
+// NewClientFrom keeps data on the interface used by the control connection.
+func NewClientFrom(addr string, session uint16, local net.IP) (*Client, error) {
+	dialer := net.Dialer{Timeout: 3 * time.Second}
+	if local != nil {
+		dialer.LocalAddr = &net.UDPAddr{IP: local}
+	}
+	c, err := dialer.Dial("udp", addr)
 	if err != nil {
 		return nil, err
 	}

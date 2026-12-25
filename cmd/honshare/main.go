@@ -47,6 +47,7 @@ type commonFlags struct {
 	ble        bool
 	bleBackend string
 	realtekDLL string
+	driversDir string
 	stack      string
 	bleAdvMode string
 	debugBLE   bool
@@ -68,8 +69,9 @@ func addCommon(fs *flag.FlagSet, f *commonFlags) {
 	fs.IntVar(&f.dfilePort, "dfile", 0, "UDP port for the real HONOR DFile receiver (default 63127, -1 = disable)")
 	fs.IntVar(&f.dtcpPort, "dtcp", 0, "TCP port for the real HONOR DTCP text command receiver (default 57849, -1 = disable)")
 	fs.BoolVar(&f.ble, "ble", true, "enable real-device BLE discovery, GATT server/client, CCMP, and Wi-Fi Direct via honshare-winrt.exe")
-	fs.StringVar(&f.bleBackend, "ble-backend", "winrt", "BLE advertising backend: winrt (safe default), intel-ioctl (opt-in OEM Intel BT IOCTL), realtek-dll (opt-in RealtekBTHuawei.dll), auto-oem (opt-in auto OEM with winrt fallback)")
+	fs.StringVar(&f.bleBackend, "ble-backend", "winrt", "BLE advertising backend: winrt (safe default), intel-ioctl, realtek-ioctl, qualcomm-hci, mediatek-ioctl, realtek-dll, auto-oem")
 	fs.StringVar(&f.realtekDLL, "realtek-dll", "", "optional explicit path to RealtekBTHuawei.dll when using -ble-backend realtek-dll")
+	fs.StringVar(&f.driversDir, "drivers-dir", "", "optional decoupled external drivers directory (overrides default drivers/ search)")
 	fs.StringVar(&f.stack, "stack", "dual", "protocol stack profile: dual (HONOR+Huawei, default), honor, huawei")
 	fs.StringVar(&f.bleAdvMode, "ble-mode", "single-legacy", "WinRT BLE advertising mode (when -ble-backend winrt): single-legacy, single-0e-name, gatt-0e, gatt-0e-pure, gatt-svc, ext, ext-inline, sec, huawei, all")
 	fs.BoolVar(&f.debugBLE, "debug-ble", false, "log raw hex of matched HONOR/HUAWEI BLE advertisements")
@@ -96,7 +98,7 @@ func (f *commonFlags) nodeCfg() node.Config {
 		TCPPort: f.tcpPort, UDPPort: f.udpPort, ReceiveDir: f.recvDir,
 		AutoAccept: f.autoAccept, Summary: f.summary, CoAP: f.coap, UDID: f.udid,
 		DFilePort: f.dfilePort, DTCPPort: f.dtcpPort,
-		BLE: f.ble, BLEBackend: f.bleBackend, RealtekDLL: f.realtekDLL,
+		BLE: f.ble, BLEBackend: f.bleBackend, RealtekDLL: f.realtekDLL, DriversDir: f.driversDir,
 		ProtocolStack: f.stack, BLEAdvMode: f.bleAdvMode, DebugBLE: f.debugBLE, WinRTPath: f.winrtPath,
 	}
 }
@@ -209,9 +211,9 @@ func runServe(args []string) int {
 	bleInfo := n.BLEInfo()
 	bleStatus := "disabled"
 	if en, _ := bleInfo["enabled"].(bool); en {
-		bleStatus = fmt.Sprintf("active (backend=%v/%v stack=%v mode=%v summary=%v bt=%v freq=%vMHz intel_ioctl=%v)",
+		bleStatus = fmt.Sprintf("active (backend=%v/%v stack=%v mode=%v summary=%v bt=%v freq=%vMHz adapter=%v)",
 			bleInfo["backend"], bleInfo["backend_used"], bleInfo["stack"], bleInfo["adv_mode"],
-			bleInfo["ble_summary"], bleInfo["bt_mac"], bleInfo["wifi_freq"], bleInfo["intel_ioctl_available"])
+			bleInfo["ble_summary"], bleInfo["bt_mac"], bleInfo["wifi_freq"], bleInfo["radio_vendor"])
 	}
 	fmt.Printf("HONOR/Huawei Share peer running\n  name    : %s\n  btname  : %s\n  summary : %s\n  ble     : %s\n  control : tcp/%d\n  discovery: udp/%d\n  coap    : udp/5684 + udp/5700 (HONOR/Huawei CoAP discovery)\n  dfile   : udp/%d (DFile UDP receiver)\n  dtcp    : tcp/%d (DTCP text receiver)\n  receive : %s\n  web     : http://%s\n",
 		n.Info().Nickname, n.Info().BtName, n.Info().Summary, bleStatus, n.Info().Port, n.Info().UDPPort,
@@ -721,7 +723,8 @@ Common flags:
   -dir <path>        receive directory (default %%USERPROFILE%%\Downloads\HONOR Share)
   -auto                    auto-accept incoming transfers
   -summary <hex>           32-hex device summary (default derived from name)
-  -ble-backend <name>      winrt (safe default), intel-ioctl, realtek-dll, auto-oem (opt-in OEM BT drivers)
+  -ble-backend <name>      winrt (safe default), intel-ioctl, realtek-ioctl, qualcomm-hci, mediatek-ioctl, realtek-dll, auto-oem
+  -drivers-dir <path>      optional decoupled external driver directory (overrides default drivers/ search)
   -stack <name>            dual (HONOR+Huawei, default), honor, huawei
 `, proto.DefaultTCPPort, proto.DefaultUDPPort)
 }
@@ -745,6 +748,11 @@ func detectVendorGATTConflicts() []string {
 		"HnTrustCircleService.exe",
 		"HiConnectivityService.exe",
 		"NearbyService.exe",
+		"MateBookService.exe",
+		"HwDistributedMainService.exe",
+		"HnrSmService.exe",
+		"HonorShare.exe",
+		"HonorConnect.exe",
 	}
 	var found []string
 	for _, proc := range known {
