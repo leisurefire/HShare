@@ -129,15 +129,17 @@ func EqualLine(cmd DTCPCommand, want string) bool {
 
 // DTCPState is the progress of a DTCP text session.
 type DTCPState struct {
-	PeerVersion int
-	Session     string
-	PreviewOK   bool
-	Confirmed   bool
-	DFileReq    bool
-	DFileOK     bool
-	Finished    bool
-	Canceled    bool
-	Rejected    bool
+	PeerVersion  int
+	Session      string
+	PreviewOK    bool
+	Confirmed    bool
+	DFileReq     bool
+	DFileOK      bool
+	DftpUsed     bool
+	NegotiateArg string
+	Finished     bool
+	Canceled     bool
+	Rejected     bool
 }
 
 // RunDTCPReceiver drives the file-receiver side of the DTCP text handshake
@@ -221,8 +223,15 @@ type DTCPReceiverHooks struct {
 	WaitPreview        func() error           // blocks until DTCP:Data preview is received
 	WaitDecision       func() (accept bool, err error)
 	OnPeerCancel       func()       // optional: invoked if peer sends cancel/disconnect while WaitDecision is active
-	OnStartDFileServer func() error // called on dfileCreateSocketServerReq before replying DfileStartServerOk
-	OnTrace            func(dir, line string)
+	OnStartDFileServer func() error // called on dfileCreateSocketServerReq/PortReq before replying DfileStartServerOk
+	OnSendPreviewRest  func()
+	OnNegotiate        func(arg string)
+	OnPercent          func(pct string)
+	// OnDftpNativeRequest is invoked when a 2026+ peer requests a DFTP native TCP socket.
+	// If nil or returning (false, nil), receiver immediately replies dftpCreateNativeSocketResponseNone
+	// so the peer falls back to DFile without waiting for a native-socket timeout.
+	OnDftpNativeRequest func(arg string) (ok bool, err error)
+	OnTrace             func(dir, line string)
 	// MinPreviewOKDelay optionally pauses briefly after WaitPreview returns so
 	// the peer finishes reading our DTCP:Data header image before previewOK arrives.
 	MinPreviewOKDelay time.Duration
@@ -235,11 +244,13 @@ type DTCPReceiverHooks struct {
 // DTCPSenderHooks coordinates DTCP:Cmd with DTCP:Data preview transmission
 // and DFile UDP sending.
 type DTCPSenderHooks struct {
-	OnSession   func(sessionID string) error // called right after reading "-<session>"; opens & sends DTCP:Data
-	OnPreviewOK func()
-	OnConfirm   func()
-	OnSendDFile func() error // called on DfileStartServerOk to push files over DFile UDP
-	OnPercent   func(pct string)
+	OnSession         func(sessionID string) error // called right after reading "-<session>"; opens & sends DTCP:Data
+	OnPreviewOK       func()
+	OnConfirm         func()
+	OnSendPreviewRest func()
+	OnNegotiate       func(arg string)
+	OnSendDFile       func() error // called on DfileStartServerOk to push files over DFile UDP
+	OnPercent         func(pct string)
 }
 
 // RunDTCPReceiverInteractive drives the file-receiver side of DTCP:Cmd with
@@ -378,6 +389,15 @@ func (c *DTCPTextConn) RunDTCPReceiverInteractive(version int, sessionID string,
 				case DTCPKeepAlive:
 					trace("TX", DTCPKeepAliveACK)
 					_ = c.SendLine(DTCPKeepAliveACK, "")
+				case DTCPSendPreviewRest:
+					if hooks.OnSendPreviewRest != nil {
+						hooks.OnSendPreviewRest()
+					}
+				case DTCPNegotiate:
+					st.NegotiateArg = cr.cmd.Arg
+					if hooks.OnNegotiate != nil {
+						hooks.OnNegotiate(cr.cmd.Arg)
+					}
 				case DTCPCancel:
 					trace("TX", DTCPCancelACK)
 					_ = c.SendLine(DTCPCancelACK, "")
@@ -386,7 +406,7 @@ func (c *DTCPTextConn) RunDTCPReceiverInteractive(version int, sessionID string,
 						hooks.OnPeerCancel()
 					}
 					return st, nil
-				case DTCPCancelACK, DTCPReject, DTCPRejectOK:
+				case DTCPCancelACK, DTCPCancelOK, DTCPReject, DTCPRejectOK:
 					st.Canceled = true
 					if hooks.OnPeerCancel != nil {
 						hooks.OnPeerCancel()
@@ -424,7 +444,7 @@ func (c *DTCPTextConn) RunDTCPReceiverInteractive(version int, sessionID string,
 		}
 		trace("RX", cmd.Raw)
 		switch cmd.Name {
-		case DTCPDfileStartServer:
+		case DTCPDfileStartServer, DTCPDfileStartServerPort:
 			st.DFileReq = true
 			if hooks.OnStartDFileServer != nil {
 				if err := hooks.OnStartDFileServer(); err != nil {
@@ -436,9 +456,43 @@ func (c *DTCPTextConn) RunDTCPReceiverInteractive(version int, sessionID string,
 				return st, err
 			}
 			st.DFileOK = true
-		case DTCPDfileFinishOK, DTCPDfileBatchOK, DTCPFinish:
+		case DTCPDftpCreateNativeReq, DTCPDftpCreateNativeServer, DTCPDftpCreateNativeClient:
+			handled := false
+			if hooks.OnDftpNativeRequest != nil {
+				ok, derr := hooks.OnDftpNativeRequest(cmd.Arg)
+				if derr != nil {
+					return st, derr
+				}
+				handled = ok
+			}
+			if handled {
+				st.DftpUsed = true
+				trace("TX", DTCPDftpCreateNativeRespOk)
+				if err := c.SendLine(DTCPDftpCreateNativeRespOk, ""); err != nil {
+					return st, err
+				}
+			} else {
+				trace("TX", DTCPDftpCreateNativeRespNone)
+				if err := c.SendLine(DTCPDftpCreateNativeRespNone, ""); err != nil {
+					return st, err
+				}
+			}
+		case DTCPDfileFinishOK, DTCPDfileBatchOK, DTCPFinish, DTCPFinishOK, DTCPDftpSendOver, DTCPDftpsendOK:
 			st.Finished = true
 			return st, nil
+		case DTCPSendPreviewRest:
+			if hooks.OnSendPreviewRest != nil {
+				hooks.OnSendPreviewRest()
+			}
+		case DTCPNegotiate:
+			st.NegotiateArg = cmd.Arg
+			if hooks.OnNegotiate != nil {
+				hooks.OnNegotiate(cmd.Arg)
+			}
+		case "DfilePercent", DTCPDftpTransPcs:
+			if hooks.OnPercent != nil {
+				hooks.OnPercent(cmd.Arg)
+			}
 		case DTCPKeepAlive:
 			trace("TX", DTCPKeepAliveACK)
 			_ = c.SendLine(DTCPKeepAliveACK, "")
@@ -447,7 +501,7 @@ func (c *DTCPTextConn) RunDTCPReceiverInteractive(version int, sessionID string,
 			_ = c.SendLine(DTCPCancelACK, "")
 			st.Canceled = true
 			return st, nil
-		case DTCPCancelACK:
+		case DTCPCancelACK, DTCPCancelOK:
 			st.Canceled = true
 			return st, nil
 		case DTCPReject, DTCPRejectOK:
@@ -509,10 +563,22 @@ func (c *DTCPTextConn) RunDTCPSenderInteractive(version int, hooks DTCPSenderHoo
 			if hooks.OnConfirm != nil {
 				hooks.OnConfirm()
 			}
+		case DTCPSpaceOK:
+			// Peer confirmed sufficient storage space before sending confirm.
+		case DTCPSendPreviewRest:
+			if hooks.OnSendPreviewRest != nil {
+				hooks.OnSendPreviewRest()
+			}
+		case DTCPNegotiate:
+			st.NegotiateArg = cmd.Arg
+			if hooks.OnNegotiate != nil {
+				hooks.OnNegotiate(cmd.Arg)
+			}
 		case DTCPReject, DTCPRejectOK:
 			st.Rejected = true
 			return st, fmt.Errorf("dtcp: receiver rejected transfer (%s, previewOK=%t, version=%d)", cmd.Name, st.PreviewOK, st.PeerVersion)
-		case DTCPCancel, DTCPCancelACK:
+		case DTCPCancel, DTCPCancelACK, DTCPCancelOK:
+			st.Canceled = true
 			return st, errors.New("dtcp: receiver canceled transfer")
 		case DTCPNotEnoughSpace:
 			return st, errors.New("dtcp: receiver has insufficient storage space")
@@ -557,12 +623,16 @@ func (c *DTCPTextConn) RunDTCPSenderInteractive(version int, hooks DTCPSenderHoo
 					if tail.Arg == "100" {
 						break
 					}
+				} else if tail.Name == DTCPFinishOK || tail.Name == DTCPFinish || tail.Name == DTCPDfileFinishOK {
+					break
 				}
 			}
 			return st, nil
 		case DTCPKeepAlive:
 			_ = c.SendLine(DTCPKeepAliveACK, "")
-		case DTCPCancel, DTCPCancelACK, DTCPReject, DTCPRejectOK:
+		case DTCPCancel, DTCPCancelACK, DTCPCancelOK, DTCPReject, DTCPRejectOK:
+			st.Canceled = cmd.Name == DTCPCancel || cmd.Name == DTCPCancelACK || cmd.Name == DTCPCancelOK
+			st.Rejected = cmd.Name == DTCPReject || cmd.Name == DTCPRejectOK
 			return st, errors.New("dtcp: receiver aborted before DFile (" + cmd.Name + ")")
 		}
 	}

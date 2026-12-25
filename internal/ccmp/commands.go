@@ -4,6 +4,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 )
 
@@ -18,6 +19,10 @@ const (
 
 	ChannelIDBLE uint32 = 1
 	ChannelIDP2P uint32 = 3
+
+	// Wi-Fi Direct negotiated roles carried in CMD_DATA_CHANNEL_NEGOTIATION_RESP/RESULT.
+	P2pRoleGO byte = 1
+	P2pRoleGC byte = 2
 )
 
 // WifiP2pCommand IDs (CCMP module 33 / 0x21).
@@ -495,4 +500,52 @@ func FormatGcInfoHuawei(goIP, ssid, p2pMac, passphrase string, freq, tcpPort int
 func FormatGcInfoHonor(gcIP, ssid, p2pMac, passphrase string, freq, tcpPort int) string {
 	return fmt.Sprintf("%s##%s\n%s\n%s\n%d\n1##version:3##%d##0",
 		gcIP, ssid, strings.ToLower(p2pMac), passphrase, freq, tcpPort)
+}
+
+// GcInfo holds parsed Wi-Fi Direct GO credentials sent by a peer over
+// CMD_SEND_GC_INFO (mod=33, cmd=3) when the local PC acts as Wi-Fi GC.
+type GcInfo struct {
+	GoIP        string
+	SSID        string
+	P2pMac      string
+	Passphrase  string
+	Freq        int
+	TCPPort     int
+	Version     string
+	HonorFormat bool
+}
+
+// ParseGcInfo parses both Huawei and HONOR CMD_SEND_GC_INFO payloads.
+func ParseGcInfo(text string) (*GcInfo, error) {
+	parts := strings.Split(strings.TrimSpace(text), "##")
+	if len(parts) < 4 {
+		return nil, fmt.Errorf("ccmp: invalid gc info format (%d sections)", len(parts))
+	}
+	goIP := strings.TrimSpace(parts[0])
+	lines := strings.Split(strings.ReplaceAll(parts[1], "\r\n", "\n"), "\n")
+	if len(lines) < 4 {
+		return nil, fmt.Errorf("ccmp: invalid gc info credentials (%d lines)", len(lines))
+	}
+	freq, err := strconv.Atoi(strings.TrimSpace(lines[3]))
+	if err != nil {
+		return nil, fmt.Errorf("ccmp: invalid gc info freq %q: %w", lines[3], err)
+	}
+	port, err := strconv.Atoi(strings.TrimSpace(parts[3]))
+	if err != nil || port <= 0 || port > 65535 {
+		return nil, fmt.Errorf("ccmp: invalid gc info port %q", parts[3])
+	}
+	info := &GcInfo{
+		GoIP:        goIP,
+		SSID:        strings.TrimSpace(lines[0]),
+		P2pMac:      strings.ToLower(strings.TrimSpace(lines[1])),
+		Passphrase:  strings.TrimSpace(lines[2]),
+		Freq:        freq,
+		TCPPort:     port,
+		Version:     strings.TrimSpace(parts[2]),
+		HonorFormat: len(lines) >= 5 || len(parts) >= 5,
+	}
+	if info.GoIP == "" || info.SSID == "" || info.Passphrase == "" {
+		return nil, errors.New("ccmp: gc info missing required ip/ssid/passphrase")
+	}
+	return info, nil
 }

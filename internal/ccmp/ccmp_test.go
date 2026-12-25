@@ -365,3 +365,25 @@ func TestParseNegoReqRealMate60Pro(t *testing.T) {
 		t.Fatalf("PeerBLESummary=%q, want 1122334455AA", ab.PeerBLESummary)
 	}
 }
+
+func TestParseGcInfoHuaweiAndHonor(t *testing.T) {
+	hw := FormatGcInfoHuawei("192.168.49.1", "DIRECT-AB-Phone", "AA:BB:CC:DD:EE:FF", "pass1234", 5180, 57849)
+	gotHw, err := ParseGcInfo(hw)
+	if err != nil {
+		t.Fatalf("ParseGcInfo(hw): %v", err)
+	}
+	if gotHw.GoIP != "192.168.49.1" || gotHw.SSID != "DIRECT-AB-Phone" || gotHw.P2pMac != "aa:bb:cc:dd:ee:ff" ||
+		gotHw.Passphrase != "pass1234" || gotHw.Freq != 5180 || gotHw.TCPPort != 57849 || gotHw.HonorFormat {
+		t.Fatalf("unexpected hw GcInfo: %+v", gotHw)
+	}
+
+	hn := FormatGcInfoHonor("192.168.49.1", "DIRECT-HN-Magic", "11:22:33:44:55:66", "honorpass", 5220, 49152)
+	gotHn, err := ParseGcInfo(hn)
+	if err != nil {
+		t.Fatalf("ParseGcInfo(hn): %v", err)
+	}
+	if gotHn.GoIP != "192.168.49.1" || gotHn.SSID != "DIRECT-HN-Magic" || gotHn.P2pMac != "11:22:33:44:55:66" ||
+		gotHn.Passphrase != "honorpass" || gotHn.Freq != 5220 || gotHn.TCPPort != 49152 || !gotHn.HonorFormat {
+		t.Fatalf("unexpected honor GcInfo: %+v", gotHn)
+	}
+}

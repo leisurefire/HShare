@@ -310,3 +310,129 @@ func TestDTCPReceiverCancelDuringWaitDecision(t *testing.T) {
 		t.Fatalf("expected Canceled=true Finished=false, got %+v", r.st)
 	}
 }
+
+// TestDTCPReceiverDftpFallbackAnd2026Commands verifies that a 2026+ sender
+// sending Negotiate#, SendPreviewRest, dftpCreateNativeSocketRequest, and then
+// falling back to dfileCreateSocketServerPortReq + finishOK completes cleanly
+// without timing out.
+func TestDTCPReceiverDftpFallbackAnd2026Commands(t *testing.T) {
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	var previewRestCalled bool
+	var negotiateArg string
+	var pctGot string
+
+	type res struct {
+		st  DTCPState
+		err error
+	}
+	done := make(chan res, 1)
+	go func() {
+		tc := NewDTCPTextConn(c1)
+		st, err := tc.RunDTCPReceiverInteractive(DTCPVersionPC, "20260101", DTCPReceiverHooks{
+			OnSendPreviewRest: func() { previewRestCalled = true },
+			OnNegotiate:       func(arg string) { negotiateArg = arg },
+			OnPercent:         func(pct string) { pctGot = pct },
+		})
+		done <- res{st, err}
+	}()
+
+	rd := bufio.NewReader(c2)
+	readLine := func() string {
+		_ = c2.SetReadDeadline(time.Now().Add(3 * time.Second))
+		l, err := rd.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read: %v", err)
+		}
+		return strings.TrimRight(l, "\r\n")
+	}
+
+	if l := readLine(); l != "Huawei.DTCP.Version:700" {
+		t.Fatalf("version=%q", l)
+	}
+	_, _ = c2.Write([]byte("Huawei.DTCP.Version:900\n"))
+	if l := readLine(); l != "-20260101" {
+		t.Fatalf("session=%q", l)
+	}
+	if l := readLine(); l != "previewOK" {
+		t.Fatalf("previewOK=%q", l)
+	}
+	if l := readLine(); l != "confirm" {
+		t.Fatalf("confirm=%q", l)
+	}
+	_, _ = c2.Write([]byte("Negotiate#cap=1\n"))
+	_, _ = c2.Write([]byte("SendPreviewRest\n"))
+	_, _ = c2.Write([]byte("dftpCreateNativeSocketRequest\n"))
+	if l := readLine(); l != DTCPDftpCreateNativeRespNone {
+		t.Fatalf("expected %s, got %q", DTCPDftpCreateNativeRespNone, l)
+	}
+	_, _ = c2.Write([]byte("dfileCreateSocketServerPortReq\n"))
+	if l := readLine(); l != DTCPDfileStartOK {
+		t.Fatalf("expected %s, got %q", DTCPDfileStartOK, l)
+	}
+	_, _ = c2.Write([]byte("DfilePercent#100\n"))
+	_, _ = c2.Write([]byte("finishOK\n"))
+
+	r := <-done
+	if r.err != nil {
+		t.Fatalf("receiver err: %v", r.err)
+	}
+	if !r.st.DFileReq || !r.st.DFileOK || !r.st.Finished || r.st.DftpUsed {
+		t.Fatalf("unexpected state: %+v", r.st)
+	}
+	if !previewRestCalled || negotiateArg != "cap=1" || pctGot != "100" {
+		t.Fatalf("hooks mismatch: previewRest=%v negotiate=%q pct=%q", previewRestCalled, negotiateArg, pctGot)
+	}
+}
+
+// TestDTCPReceiverDftpNativeOk verifies that when OnDftpNativeRequest returns
+// true, receiver responds with dftpCreateNativeSocketResponseOk and marks DftpUsed.
+func TestDTCPReceiverDftpNativeOk(t *testing.T) {
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	type res struct {
+		st  DTCPState
+		err error
+	}
+	done := make(chan res, 1)
+	go func() {
+		tc := NewDTCPTextConn(c1)
+		st, err := tc.RunDTCPReceiverInteractive(DTCPVersionPC, "20260102", DTCPReceiverHooks{
+			OnDftpNativeRequest: func(arg string) (bool, error) { return true, nil },
+		})
+		done <- res{st, err}
+	}()
+
+	rd := bufio.NewReader(c2)
+	readLine := func() string {
+		_ = c2.SetReadDeadline(time.Now().Add(3 * time.Second))
+		l, err := rd.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read: %v", err)
+		}
+		return strings.TrimRight(l, "\r\n")
+	}
+
+	_ = readLine() // version
+	_, _ = c2.Write([]byte("Huawei.DTCP.Version:900\n"))
+	_ = readLine() // session
+	_ = readLine() // previewOK
+	_ = readLine() // confirm
+	_, _ = c2.Write([]byte("dftpCreateNativeSocketRequest\n"))
+	if l := readLine(); l != DTCPDftpCreateNativeRespOk {
+		t.Fatalf("expected %s, got %q", DTCPDftpCreateNativeRespOk, l)
+	}
+	_, _ = c2.Write([]byte("DFTP_SEND_OVER\n"))
+
+	r := <-done
+	if r.err != nil {
+		t.Fatalf("receiver err: %v", r.err)
+	}
+	if !r.st.DftpUsed || !r.st.Finished {
+		t.Fatalf("expected DftpUsed=true Finished=true, got %+v", r.st)
+	}
+}

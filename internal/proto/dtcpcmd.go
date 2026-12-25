@@ -38,33 +38,48 @@ import (
 //	PC:    DfileFinishOk\n
 
 const (
-	DTCPVersionCmd = "Huawei.DTCP.Version"
-	DTCPVersionPC  = 700 // captured: PC sends Huawei.DTCP.Version:700
-	DTCPVersionPH  = 900 // captured: phone sends Huawei.DTCP.Version:900
+	DTCPVersionCmd     = "Huawei.DTCP.Version"
+	DTCPVersionLegacy  = 200 // HONOR SynergyService legacy compatibility version
+	DTCPVersionHuawei6 = 600 // Huawei PCManager v14 baseline DTCP version
+	DTCPVersionPC      = 700 // captured: PC sends Huawei.DTCP.Version:700
+	DTCPVersionHuawei8 = 800 // Huawei PCManager v14 enhanced DTCP version
+	DTCPVersionPH      = 900 // captured: phone sends Huawei.DTCP.Version:900
 )
 
 // DTCP command names.
 const (
-	DTCPConfirm          = "confirm"
-	DTCPPreviewOK        = "previewOK"
-	DTCPReject           = "reject"
-	DTCPRejectOK         = "rejectOK"
-	DTCPCancel           = "cancel"
-	DTCPCancelACK        = "cancelACK"
-	DTCPFinish           = "finish"
-	DTCPSpaceOK          = "spaceOK"
-	DTCPNotEnoughSpace   = "notEnoughSpace"
-	DTCPEmptyOK          = "emptyOK"
-	DTCPDftpsendOK       = "dftpsendOK"
-	DTCPDfileStartServer = "dfileCreateSocketServerReq"
-	DTCPDfileStartOK     = "DfileStartServerOk"
-	DTCPDfileFinishOK    = "DfileFinishOk"
-	DTCPDfileBatchOK     = "DfileBatchFinishOk"
-	DTCPKeepConnect      = "KeepConnect"
-	DTCPKeepAlive        = "KeepAlive"
-	DTCPKeepAliveACK     = "KeepAliveACK"
-	DTCPEndConnect       = "EndConnect"
-	DTCPCommonCmd        = "commonCmd"
+	DTCPConfirm                  = "confirm"
+	DTCPPreviewOK                = "previewOK"
+	DTCPReject                   = "reject"
+	DTCPRejectOK                 = "rejectOK"
+	DTCPCancel                   = "cancel"
+	DTCPCancelACK                = "cancelACK"
+	DTCPCancelOK                 = "cancelOK"
+	DTCPFinish                   = "finish"
+	DTCPFinishOK                 = "finishOK"
+	DTCPSpaceOK                  = "spaceOK"
+	DTCPNotEnoughSpace           = "notEnoughSpace"
+	DTCPEmptyOK                  = "emptyOK"
+	DTCPSendPreviewRest          = "SendPreviewRest"
+	DTCPNegotiate                = "Negotiate"
+	DTCPDftpsendOK               = "dftpsendOK"
+	DTCPDftpSendOver             = "DFTP_SEND_OVER"
+	DTCPDftpTransPcs             = "dftptransPcs"
+	DTCPDftpCreateNativeReq      = "dftpCreateNativeSocketRequest"
+	DTCPDftpCreateNativeRespNone = "dftpCreateNativeSocketResponseNone"
+	DTCPDftpCreateNativeRespOk   = "dftpCreateNativeSocketResponseOk"
+	DTCPDftpCreateNativeClient   = "dftpCreateNativeClientSocket"
+	DTCPDftpCreateNativeServer   = "dftpCreateNativeServerSocket"
+	DTCPDfileStartServer         = "dfileCreateSocketServerReq"
+	DTCPDfileStartServerPort     = "dfileCreateSocketServerPortReq"
+	DTCPDfileStartOK             = "DfileStartServerOk"
+	DTCPDfileFinishOK            = "DfileFinishOk"
+	DTCPDfileBatchOK             = "DfileBatchFinishOk"
+	DTCPKeepConnect              = "KeepConnect"
+	DTCPKeepAlive                = "KeepAlive"
+	DTCPKeepAliveACK             = "KeepAliveACK"
+	DTCPEndConnect               = "EndConnect"
+	DTCPCommonCmd                = "commonCmd"
 )
 
 // DTCPCommand is one decoded line of the DTCP text channel.
@@ -103,9 +118,14 @@ func ParseDTCPLine(line string) DTCPCommand {
 // IsDTCPCommand reports whether name is a known DTCP command or prefix.
 func IsDTCPCommand(name string) bool {
 	switch name {
-	case DTCPConfirm, DTCPPreviewOK, DTCPReject, DTCPRejectOK, DTCPCancel, DTCPCancelACK,
-		DTCPFinish, DTCPSpaceOK, DTCPNotEnoughSpace, DTCPEmptyOK, DTCPDftpsendOK,
-		DTCPDfileStartServer, DTCPDfileStartOK, DTCPDfileFinishOK, DTCPDfileBatchOK,
+	case DTCPConfirm, DTCPPreviewOK, DTCPReject, DTCPRejectOK,
+		DTCPCancel, DTCPCancelACK, DTCPCancelOK,
+		DTCPFinish, DTCPFinishOK, DTCPSpaceOK, DTCPNotEnoughSpace, DTCPEmptyOK,
+		DTCPSendPreviewRest, DTCPNegotiate,
+		DTCPDftpsendOK, DTCPDftpSendOver, DTCPDftpTransPcs,
+		DTCPDftpCreateNativeReq, DTCPDftpCreateNativeRespNone, DTCPDftpCreateNativeRespOk,
+		DTCPDftpCreateNativeClient, DTCPDftpCreateNativeServer,
+		DTCPDfileStartServer, DTCPDfileStartServerPort, DTCPDfileStartOK, DTCPDfileFinishOK, DTCPDfileBatchOK,
 		DTCPKeepConnect, DTCPKeepAlive, DTCPKeepAliveACK, DTCPEndConnect, DTCPCommonCmd,
 		DTCPVersionCmd, "DfilePercent", "session":
 		return true
@@ -116,7 +136,7 @@ func IsDTCPCommand(name string) bool {
 // EncodeDTCPLine serialises a command (adds trailing '\n').
 func EncodeDTCPLine(name, arg string) []byte {
 	if arg != "" {
-		if name == "DfilePercent" {
+		if name == "DfilePercent" || name == DTCPNegotiate {
 			return []byte(name + "#" + arg + "\n")
 		}
 		return []byte(name + ":" + arg + "\n")
