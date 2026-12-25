@@ -372,6 +372,7 @@ fn conflicts() -> Vec<String> {
         "NearbyService.exe",
         "MateBookService.exe",
         "HwDistributedMainService.exe",
+        "DistributedFileService.exe",
         "HnrSmService.exe",
         "HonorShare.exe",
         "HonorConnect.exe",

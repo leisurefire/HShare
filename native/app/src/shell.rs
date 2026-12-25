@@ -405,6 +405,9 @@ impl Check {
             | "pcmanagertray.exe"
             | "pcmanagermainservice.exe"
             | "honorworkstation.exe"
+            | "hnworkstationlauncher.exe"
+            | "hnnetworksharingtray.exe"
+            | "hwshareui.exe"
             | "hihonornote.exe" => {
                 self.trays.push(exe.to_owned());
                 return;
@@ -414,6 +417,7 @@ impl Check {
             | "nearbyservice.exe"
             | "matebookservice.exe"
             | "hwdistributedmainservice.exe"
+            | "distributedfileservice.exe"
             | "hnrsmservice.exe"
             | "honorshare.exe"
             | "honorconnect.exe" => {}
@@ -421,6 +425,7 @@ impl Check {
                 if ![
                     "(matebookservice)",
                     "(hwdistributedmainservice)",
+                    "(distributedfileservice)",
                     "(hnrsmservice)",
                     "(hntrustcircleservice)",
                     "(hiconnectivityservice)",
@@ -784,13 +789,19 @@ mod tests {
         let mut c = Check::default();
         c.observe("svchost.exe", "Share (NearbyService)");
         c.observe("PCManagerTray.exe", "");
+        c.observe("HwShareUI.exe", "");
         c.observe("HonorShare.exe", "");
+        c.observe("DistributedFileService.exe", "");
         c.observe("app.exe", "Unrelated (AnotherNearbyService)");
         assert_eq!(
             c.conflicts,
-            ["Share (NearbyService) · svchost.exe", "HonorShare.exe"]
+            [
+                "Share (NearbyService) · svchost.exe",
+                "HonorShare.exe",
+                "DistributedFileService.exe"
+            ]
         );
-        assert_eq!(c.trays, ["PCManagerTray.exe"]);
+        assert_eq!(c.trays, ["PCManagerTray.exe", "HwShareUI.exe"]);
     }
     #[test]
     fn nested_default_uses_explorer_icon() {

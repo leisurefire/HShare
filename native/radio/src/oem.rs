@@ -495,6 +495,21 @@ fn legacy_config(inst: u8, s: &Slot, interval: u16) -> [u8; 23] {
     }
     out
 }
+fn retry_transient<T>(
+    attempts: usize,
+    delay_ms: u64,
+    mut op: impl FnMut() -> Result<T>,
+) -> Result<T> {
+    for attempt in 0..attempts {
+        match op() {
+            Ok(v) => return Ok(v),
+            Err(e) if attempt + 1 == attempts => return Err(e),
+            Err(_) => thread::sleep(Duration::from_millis(delay_ms * (attempt as u64 + 1))),
+        }
+    }
+    unreachable!()
+}
+
 fn start_intel(d: &Device, fid: u16, s: &Slot, interval: u16) -> Result<()> {
     let id = fid.to_le_bytes();
     let _ = d.send(0xffdc3a0c, &id);
@@ -514,6 +529,58 @@ fn start_intel(d: &Device, fid: u16, s: &Slot, interval: u16) -> Result<()> {
         thread::sleep(Duration::from_millis(120));
     }
     unreachable!()
+}
+
+fn start_realtek(d: &Device, inst: u8, s: &Slot, interval: u16) -> Result<()> {
+    retry_transient(3, 40, || {
+        let _ = d.realtek(0x2234b8, &[inst]);
+        d.realtek(0x2234ac, &legacy_config(inst, s, interval))?;
+        d.realtek(0x2234b0, &[&[inst][..], &s.adv].concat())?;
+        if !s.scan.is_empty() {
+            d.realtek(0x2234d0, &[&[inst][..], &s.scan].concat())?;
+        }
+        d.realtek(0x2234b4, &[inst])
+    })
+}
+
+fn start_qualcomm(d: &Device, mfg: u16, inst: u8, s: &Slot, interval: u16) -> Result<()> {
+    retry_transient(3, 40, || {
+        let _ = d.qualcomm(mfg, &[5, 0, inst]);
+        d.qualcomm(mfg, &[&[1][..], &legacy_config(inst, s, interval)].concat())?;
+        for (code, data) in [(2, &s.adv), (3, &s.scan)] {
+            if data.is_empty() {
+                continue;
+            }
+            let mut payload = [0; 34];
+            payload[0] = code;
+            payload[1] = data.len() as u8;
+            payload[2..2 + data.len()].copy_from_slice(data);
+            payload[33] = inst;
+            d.qualcomm(mfg, &payload)?;
+        }
+        d.qualcomm(mfg, &[5, 1, inst])
+    })
+}
+
+fn start_mediatek(d: &Device, inst: u8, s: &Slot, interval: u16) -> Result<()> {
+    let mut params = [0; 25];
+    params[0] = inst;
+    params[1] = 0x13;
+    params[3..5].copy_from_slice(&interval.to_le_bytes());
+    params[6..8].copy_from_slice(&interval.to_le_bytes());
+    params[9] = 7;
+    params[10] = s.mac.is_some() as u8;
+    params[19..24].copy_from_slice(&[0x7f, 1, 0, 1, inst]);
+    retry_transient(3, 40, || {
+        let _ = d.mediatek(0x2039, &[0, 1, inst, 0, 0, 0]);
+        d.mediatek(0x2036, &params)?;
+        for (op, data) in [(0x2037, &s.adv), (0x2038, &s.scan)] {
+            if !data.is_empty() {
+                d.mediatek(op, &[&[inst, 3, 0, data.len() as u8][..], data].concat())?;
+            }
+        }
+        d.mediatek(0x2039, &[1, 1, inst, 0, 0, 0])
+    })
 }
 enum Hardware {
     Intel(Device),
@@ -594,49 +661,15 @@ impl Driver {
                     format!("0x{:04X}", FEATURES[i])
                 }
                 Hardware::Realtek(d) => {
-                    d.realtek(0x2234ac, &legacy_config(inst, s, self.interval))?;
-                    d.realtek(0x2234b0, &[&[inst][..], &s.adv].concat())?;
-                    if !s.scan.is_empty() {
-                        d.realtek(0x2234d0, &[&[inst][..], &s.scan].concat())?;
-                    }
-                    d.realtek(0x2234b4, &[inst])?;
+                    start_realtek(d, inst, s, self.interval)?;
                     format!("inst{inst}")
                 }
                 Hardware::Qualcomm(d, mfg) => {
-                    d.qualcomm(
-                        *mfg,
-                        &[&[1][..], &legacy_config(inst, s, self.interval)].concat(),
-                    )?;
-                    for (code, data) in [(2, &s.adv), (3, &s.scan)] {
-                        if data.is_empty() {
-                            continue;
-                        }
-                        let mut payload = [0; 34];
-                        payload[0] = code;
-                        payload[1] = data.len() as u8;
-                        payload[2..2 + data.len()].copy_from_slice(data);
-                        payload[33] = inst;
-                        d.qualcomm(*mfg, &payload)?;
-                    }
-                    d.qualcomm(*mfg, &[5, 1, inst])?;
+                    start_qualcomm(d, *mfg, inst, s, self.interval)?;
                     format!("inst{inst}")
                 }
                 Hardware::MediaTek(d) => {
-                    let mut params = [0; 25];
-                    params[0] = inst;
-                    params[1] = 0x13;
-                    params[3..5].copy_from_slice(&self.interval.to_le_bytes());
-                    params[6..8].copy_from_slice(&self.interval.to_le_bytes());
-                    params[9] = 7;
-                    params[10] = s.mac.is_some() as u8;
-                    params[19..24].copy_from_slice(&[0x7f, 1, 0, 1, inst]);
-                    d.mediatek(0x2036, &params)?;
-                    for (op, data) in [(0x2037, &s.adv), (0x2038, &s.scan)] {
-                        if !data.is_empty() {
-                            d.mediatek(op, &[&[inst, 3, 0, data.len() as u8][..], data].concat())?;
-                        }
-                    }
-                    d.mediatek(0x2039, &[1, 1, inst, 0, 0, 0])?;
+                    start_mediatek(d, inst, s, self.interval)?;
                     format!("h{inst}")
                 }
                 Hardware::RealtekDll(d) => {
@@ -680,9 +713,21 @@ impl Driver {
                         start_intel(d, fid, &self.slots[i], self.interval)?;
                     }
                 }
-                Hardware::Realtek(d) => d.realtek(0x2234b4, &[inst])?,
-                Hardware::Qualcomm(d, id) => d.qualcomm(*id, &[5, 1, inst])?,
-                Hardware::MediaTek(d) => d.mediatek(0x2039, &[1, 1, inst, 0, 0, 0])?,
+                Hardware::Realtek(d) => {
+                    if d.realtek(0x2234b4, &[inst]).is_err() {
+                        start_realtek(d, inst, &self.slots[i], self.interval)?;
+                    }
+                }
+                Hardware::Qualcomm(d, id) => {
+                    if d.qualcomm(*id, &[5, 1, inst]).is_err() {
+                        start_qualcomm(d, *id, inst, &self.slots[i], self.interval)?;
+                    }
+                }
+                Hardware::MediaTek(d) => {
+                    if d.mediatek(0x2039, &[1, 1, inst, 0, 0, 0]).is_err() {
+                        start_mediatek(d, inst, &self.slots[i], self.interval)?;
+                    }
+                }
                 Hardware::RealtekDll(_) => {}
             }
         }
@@ -697,13 +742,19 @@ impl Driver {
             let result = match &self.hardware {
                 Hardware::Intel(d) => {
                     let fid = FEATURES[i].to_le_bytes();
-                    d.send(0xffdc3a0c, &fid).or(d.send(0xffdc3a14, &fid))
+                    retry_transient(2, 30, || {
+                        d.send(0xffdc3a0c, &fid)
+                            .or_else(|_| d.send(0xffdc3a14, &fid))
+                    })
                 }
-                Hardware::Realtek(d) => d.realtek(0x2234b8, &[inst]),
-                Hardware::Qualcomm(d, id) => d.qualcomm(*id, &[5, 0, inst]),
-                Hardware::MediaTek(d) => d
-                    .mediatek(0x2039, &[0, 1, inst, 0, 0, 0])
-                    .or(d.mediatek(0x203c, &[inst])),
+                Hardware::Realtek(d) => retry_transient(2, 30, || d.realtek(0x2234b8, &[inst])),
+                Hardware::Qualcomm(d, id) => {
+                    retry_transient(2, 30, || d.qualcomm(*id, &[5, 0, inst]))
+                }
+                Hardware::MediaTek(d) => retry_transient(2, 30, || {
+                    d.mediatek(0x2039, &[0, 1, inst, 0, 0, 0])
+                        .or_else(|_| d.mediatek(0x203c, &[inst]))
+                }),
                 Hardware::RealtekDll(d) => {
                     let rc = unsafe { (d.disable)(inst, d.handle) };
                     if rc == 0 {
