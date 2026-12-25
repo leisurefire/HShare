@@ -6,7 +6,9 @@ This document describes the wire protocols implemented by `honshare` for interop
 
 ## 1. End-to-End Transfer Architecture
 
-A phone ↔ PC transfer runs across six protocol layers:
+The following sequence shows a BLE-negotiated transfer with the PC as group owner. The Go sender can skip link setup when it uniquely matches a local peer by identifier and both DTCP and DFile ports are present. A failed TCP dial permits fallback to BLE. Once the session starts, rejection or failure does not trigger a second request.
+
+The desktop **Same WLAN** mode uses [a separate Rust implementation](../native/lan) adapted from NekoDrop. It is distinct from both this local route and the PC-to-PC protocol in section 8.
 
 ```text
 1. Discovery       BLE legacy multi-adv (0x027D / 0x09C6 MfgData + 0xFE35 ScanRsp)
@@ -91,7 +93,7 @@ DeviceHash = HMAC-SHA256(key = rsaPubDER[0:16], msg = rsaPubDER)[0:20]
 
 - HarmonyOS / MagicOS phones require connectable legacy `ADV_IND` (`0x027D`) paired with `SCAN_RSP` (`0xFE35`) on the same Bluetooth address (`Public` MAC matching GATT `0xFE35`).
 - Standard Windows WinRT `BluetoothLEAdvertisementPublisher` only emits non-connectable `ADV_NONCONN_IND` without custom `SCAN_RSP`, while `GattServiceProvider` limits custom service data and does not attach arbitrary `0x027D` manufacturer data.
-- On supported Intel/Realtek Bluetooth adapters with OEM multi-adv interfaces, `honshare` supports opt-in multi-slot advertising (`-ble-backend intel-ioctl | realtek-dll | auto-oem`) and re-arms connectable advertising handles after each BLE GATT connection (required by Bluetooth 5.0 Core Spec when a peripheral accepts a connection).
+- Native advertising backends are `intel-ioctl`, `realtek-ioctl`, `qualcomm-hci` and `mediatek-ioctl`. After a GATT connection, the node can re-arm their advertising slots. `realtek-dll` is an optional separate backend. Check that GATT is registered and advertising slots were started before reporting success.
 
 ---
 
@@ -151,11 +153,11 @@ Payload is a sequence of EA-encoded TLVs `[tag(EA)][len(EA)][value]`:
 
 ---
 
-## 5. Layer 4: Wi-Fi Direct Legacy AP Group Owner
+## 5. Layer 4: establishing the transfer link
 
-- Started via Windows WinRT `WiFiDirectAdvertisementPublisher` with `LegacySettings.IsEnabled = true` (`DIRECT-xx-HonShare`, WPA2 passphrase, Group Owner IP `192.168.137.1`).
-- Frequency is aligned with the PC's current active WLAN STA channel (queried via `wlanapi.dll`, e.g., `5180 MHz` on 5 GHz) to minimize radio channel-switching loss; falls back to `2437 MHz` (ch 6) on Ethernet-only hosts with an idle Wi-Fi adapter.
-- P2P TCP sockets use TCP KeepAlive (5 s) plus a 2 s teardown grace timer after `DTCP:Cmd` finishes so half-open Wi-Fi Direct drops cannot lock the GO resource.
+- **PC as group owner (role 1).** The WinRT bridge starts `WiFiDirectAdvertisementPublisher` in legacy mode. An optional Intel Wi-Fi component can request a preferred 5 GHz channel. The bridge resets the hint on teardown.
+- **Temporary hotspot.** If group owner setup fails, the bridge can start a Windows mobile hotspot with temporary credentials. It skips hotspots already in use and attempts to restore the previous configuration on stop.
+- **PC as group client (role 2).** If the peer can host the group and the PC cannot, or the peer requires that role, the PC requests group credentials over BLE. It joins with a temporary WLAN profile, checks that the peer address is on the joined subnet and binds outgoing control and data sockets to that interface. On disconnect it removes its temporary profile and attempts to restore the previous connection unless the user selected a different network.
 
 ---
 
@@ -184,6 +186,8 @@ Additional control lines:
 - `cancel` → `cancelACK` (sender cancellation; receiver immediately resets partial DFile session state).
 - `reject` / `rejectOK` (receiver refusal).
 - `notEnoughSpace`, `DfileBatchFinishOk`, `DfilePercent#<0..100>`.
+
+When a peer requests a native DFTP socket, the receiver sends `dftpCreateNativeSocketResponseNone` unless a registered handler accepts the request. The desktop uses the default response. A peer that supports fallback can continue over DFile. Recognizing DFTP control messages does not provide a native DFTP data channel.
 
 ### 6.2 `DTCP:Data` (Big-Endian Binary Preview Stream)
 
