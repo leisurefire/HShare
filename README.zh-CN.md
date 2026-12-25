@@ -19,7 +19,7 @@ HShare 让 Windows 电脑与附近的荣耀分享、华为分享设备互传文�
 
 ## 快速开始
 
-1. 在装有 WebView2 的 Windows 10 或 11 x64 上运行 `HShare-0.1.15-windows-amd64-setup.exe`。使用便携版时，将 `HShare.exe`、`honshare-winrt.exe`、`hshare_lan.dll` 放在同一目录。升级前先从托盘退出旧版。
+1. 从 [最新版本](https://github.com/leisurefire/HShare/releases/latest) 下载安装包或便携版。在装有 WebView2 的 Windows 10 或 11 x64 上运行 `-setup.exe` 安装包，或解压 `-portable.zip` 后运行 `HShare.exe`。请将 `honshare-winrt.exe`、`hshare_lan.dll` 与主程序放在同一目录。升级前先从托盘退出旧版。
 2. 选择设备，将文件或文件夹拖入窗口。也可用 **Ctrl+O** 选择文件、**Ctrl+Shift+O** 选择文件夹、**Ctrl+Enter** 发送。每个文件夹单独打包为 ZIP，保留最外层目录和空目录，请预留临时磁盘空间。
 3. 收件时核对发送人和文件信息。默认接收目录为 `%USERPROFILE%\Downloads\HShare`。关闭主窗口后会继续在托盘运行。
 
@@ -44,6 +44,12 @@ pnpm --dir desktop/frontend install --frozen-lockfile
 ```
 
 便携版和安装包输出到 `release\`。若脚本找不到 NSIS，可用 `-MakeNSIS` 指定 `makensis.exe` 完整路径。版本号取自 [package.json](desktop/frontend/package.json)。
+
+### 自动构建与发布
+
+向 `main` 推送、提交到 `main` 的 PR 和手动运行都会触发 [GitHub Actions](https://github.com/leisurefire/HShare/actions/workflows/windows.yml) 测试并构建 Windows x64 版本。`windows-amd64` 构建产物保留 14 天。
+
+发布前更新项目版本号和[更新记录](docs/RELEASE_NOTES.md)，再为通过测试的提交推送对应标签，例如 `v0.1.15`。只有推送匹配的版本标签且全部检查通过后，才会自动发布安装包、便携版 ZIP、命令行 ZIP 和 `SHA256SUMS`。
 
 ### 命令行和本地网页
 

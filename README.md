@@ -19,7 +19,7 @@ Same WLAN uses the [NekoDrop-based LAN module](#license-and-acknowledgments). It
 
 ## Desktop quick start
 
-1. On Windows 10 or 11 x64 with WebView2, run `HShare-0.1.15-windows-amd64-setup.exe` or launch `HShare.exe` from the portable folder. Keep `honshare-winrt.exe` and `hshare_lan.dll` beside it. Exit a running copy from the tray before upgrading.
+1. [Download the latest release](https://github.com/leisurefire/HShare/releases/latest) for Windows 10 or 11 x64 with WebView2. Run the `-setup.exe` installer or extract the `-portable.zip` archive and launch `HShare.exe`. Keep `honshare-winrt.exe` and `hshare_lan.dll` beside it. Exit a running copy from the tray before upgrading.
 2. Choose a device, then drop files or folders on the window. **Ctrl+O** adds files, **Ctrl+Shift+O** adds a folder and **Ctrl+Enter** sends. Each folder becomes a ZIP containing its top-level directory and empty subfolders. Allow space for the temporary archive.
 3. Confirm incoming requests in the main window. The default inbox is `%USERPROFILE%\Downloads\HShare`. Closing the window keeps the app in the tray.
 
@@ -46,6 +46,12 @@ pnpm --dir desktop/frontend install --frozen-lockfile
 ```
 
 The portable folder and installer appear in `release\`. If NSIS is outside the search path, pass `-MakeNSIS` with the full path to `makensis.exe`. The version comes from [package.json](desktop/frontend/package.json).
+
+### Automated builds and releases
+
+[GitHub Actions](https://github.com/leisurefire/HShare/actions/workflows/windows.yml) tests and builds Windows x64 packages on pushes and pull requests to `main` and on manual runs. The `windows-amd64` artifact is kept for 14 days.
+
+To publish, update the package version and [release notes](docs/RELEASE_NOTES.md), then push a matching tag such as `v0.1.15` on the tested commit. Only a tag push publishes the installer, portable ZIP, CLI ZIP and `SHA256SUMS` after all checks pass.
 
 ### CLI and local web interface
 

@@ -1,0 +1,123 @@
+name: Windows build and release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check package version
+        run: |
+          $version = (Get-Content desktop/frontend/package.json -Raw | ConvertFrom-Json).version
+          if ($version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') { throw "Invalid installer version $version" }
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -cne "v$version") {
+            throw "Expected tag v$version, got $env:GITHUB_REF_NAME"
+          }
+          "VERSION=$version" >> $env:GITHUB_ENV
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.27.5'
+          cache-dependency-path: desktop/go.sum
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: desktop/frontend/package.json
+          cache: true
+          cache_dependency_path: desktop/frontend/pnpm-lock.yaml
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+          key: cargo-windows-${{ hashFiles('native/lan/Cargo.lock') }}
+
+      - name: Prepare Windows build dependencies
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          choco install nsis --version=3.11.0 --yes --no-progress
+          rustc -Vv
+          cargo fetch --locked --manifest-path native/lan/Cargo.toml
+          pnpm --dir desktop/frontend install --frozen-lockfile
+
+      - name: Test Go core and Rust LAN library
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          go test ./cmd/... ./internal/...
+          cargo test --locked --offline --manifest-path native/lan/Cargo.toml
+
+      - name: Check frontend and build desktop installer
+        run: ./scripts/build-desktop.ps1 -MakeNSIS "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
+
+      - name: Test desktop with packaged LAN library
+        run: |
+          $env:HSHARE_LAN_LIBRARY = "$PWD\release\HShare-$env:VERSION-windows-amd64\hshare_lan.dll"
+          go -C desktop test -count=1 ./...
+
+      - name: Package desktop and CLI
+        run: |
+          $base = "HShare-$env:VERSION-windows-amd64"
+          $desktop = "release/$base"
+          $cli = "release/honshare-$env:VERSION-windows-amd64"
+          New-Item -ItemType Directory -Path dist, $cli | Out-Null
+          go build -ldflags "-s -w" -o "$cli/honshare.exe" ./cmd/honshare
+          if ($LASTEXITCODE) { throw 'CLI build failed' }
+          Copy-Item "$desktop/honshare-winrt.exe", "$desktop/GPL-3.0.txt", "$desktop/HShare-source.zip", README.md, README.zh-CN.md $cli
+          Copy-Item "$desktop-setup.exe" dist
+          Compress-Archive -LiteralPath $desktop -DestinationPath "dist/$base-portable.zip"
+          Compress-Archive -LiteralPath $cli -DestinationPath "dist/$(Split-Path $cli -Leaf).zip"
+          Get-ChildItem dist -File | Get-FileHash -Algorithm SHA256 | ForEach-Object {
+            "$($_.Hash.ToLowerInvariant())  $(Split-Path $_.Path -Leaf)"
+          } | Set-Content dist/SHA256SUMS -Encoding ascii
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-amd64
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+  release:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: build
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-amd64
+          path: dist
+      - name: Verify and publish Windows packages
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum --check SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "HShare $GITHUB_REF_NAME" \
+            --notes "Windows x64 · [更新记录 / Release notes]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/docs/RELEASE_NOTES.md)
+
+          - **setup.exe** — 桌面安装包 / Desktop installer (WebView2)
+          - **portable.zip** — 便携版，解压后运行 HShare.exe / Extract and run HShare.exe
+          - **honshare-*.zip** — 命令行及本地网页 / CLI and local web interface
+          - **SHA256SUMS** — 文件校验值 / Package checksums" \
+            ./*.exe ./*.zip SHA256SUMS
