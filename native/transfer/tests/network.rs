@@ -202,6 +202,54 @@ fn dtcp_preview_confirm_or_reject() {
 }
 
 #[test]
+fn many_files_share_one_preview_and_one_decision() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let dst = tempfile::tempdir().unwrap();
+    let (sender, _) = host(dst.path(), 0, false);
+    let udp = listen(sender.clone(), 0, 0).unwrap();
+    let (mut receiver, events) = host(dst.path(), udp.dfile_port(), false);
+    let asks = Arc::new(AtomicUsize::new(0));
+    receiver.decide = {
+        let asks = asks.clone();
+        Arc::new(move |_| asks.fetch_add(1, Ordering::Relaxed) == 0)
+    };
+    let files: Vec<_> = (0..81u8)
+        .map(|i| File {
+            name: format!("transfer-{i:03}-multi-batch-preview-test.bin"),
+            size: 1500,
+            inline: Some(vec![i; 1500].into()),
+            path: Default::default(),
+        })
+        .collect();
+    let (cmd, rx) = pair();
+    let (data, mut stream) = pair();
+    let (tx, previews) = mpsc::channel();
+    let reader = thread::spawn(move || {
+        let preview = read_preview(&mut stream).unwrap();
+        assert_eq!(preview.files.len(), 81);
+        tx.send(preview).unwrap();
+        stream
+    });
+    let peer = thread::spawn(move || receive_p2p(rx, previews, &receiver, "test"));
+    send_p2p(cmd, || Ok(data), 0, &sender, "tx", &files).unwrap();
+    peer.join().unwrap().unwrap();
+    reader.join().unwrap();
+    assert_eq!(asks.load(Ordering::Relaxed), 1);
+    for (i, file) in files.iter().enumerate() {
+        assert_eq!(
+            fs::read(dst.path().join(&file.name)).unwrap(),
+            vec![i as u8; 1500]
+        );
+    }
+    let progress: Vec<_> = events
+        .try_iter()
+        .filter_map(|(_, v)| v["done"].as_u64())
+        .collect();
+    assert_eq!(progress.last(), Some(&(81 * 1500)));
+    assert!(progress.windows(2).all(|w| w[0] <= w[1]));
+}
+
+#[test]
 fn dtcp_keepalive_cancel_during_decision() {
     let dir = tempfile::tempdir().unwrap();
     let (mut host, _) = host(dir.path(), 0, false);
@@ -401,6 +449,82 @@ fn negotiated_port_mtu_retransmit_and_finish_handshake() {
     let result = send_lan(cmd, 0, &[file], |_, _| {});
     script.join().unwrap();
     result.unwrap();
+}
+
+#[test]
+fn negotiated_mtu_splits_utf8_names_and_scopes_retries_to_each_batch() {
+    let (cmd, mut peer) = pair();
+    let udp = UdpSocket::bind((LOCAL, 0)).unwrap();
+    let port = udp.local_addr().unwrap().port();
+    let script = thread::spawn(move || {
+        let wait = Some(Duration::from_secs(4));
+        peer.set_read_timeout(wait).unwrap();
+        udp.set_read_timeout(wait).unwrap();
+        let mut lines = BufReader::new(peer.try_clone().unwrap()).lines();
+        assert_eq!(lines.next().unwrap().unwrap(), "Huawei.DTCP.Version:700");
+        writeln!(peer, "Huawei.DTCP.Version:700\n55\npreviewOK\nconfirm").unwrap();
+        assert_eq!(lines.next().unwrap().unwrap(), "dfileCreateSocketServerReq");
+        writeln!(peer, "DfileStartServerOk").unwrap();
+        let mut buf = [0; 2048];
+        let (_, addr) = udp.recv_from(&mut buf).unwrap();
+        udp.connect(addr).unwrap();
+        udp.send(&[8, 0, 0, 0, 0, 0, 0, 8, 2, 0, 0, 1, 0, 0, 0, 1])
+            .unwrap();
+        for id in 1..=3 {
+            assert_eq!(udp.recv(&mut buf).unwrap(), 293);
+            assert_eq!(&buf[..12], &[1, 0, 0, 0, 0, id, 1, 29, 0, 1, 0, 1]);
+            udp.send(&[2, 0, 0, 0, 0, id, 0, 2, 0, 1]).unwrap();
+            assert_eq!(udp.recv(&mut buf).unwrap(), 15);
+            assert_eq!((buf[0], buf[5], buf[14]), (4, id, id));
+            if id > 1 {
+                udp.send(&[6, 0, 0, 0, 0, id - 1, 0, 2, 0, 1]).unwrap();
+                udp.send(&[
+                    5, 0, 0, 0, 0, id, 0, 12, 0, 200, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0,
+                ])
+                .unwrap();
+                assert_eq!(udp.recv(&mut buf).unwrap(), 15);
+                assert_eq!((buf[0], buf[1], buf[5], buf[14]), (4, 7, id, id));
+            }
+            udp.send(&[6, 0, 0, 0, 0, id, 0, 2, 0, 1]).unwrap();
+            for _ in 0..3 {
+                assert_eq!(udp.recv(&mut buf).unwrap(), 8);
+                assert_eq!(&buf[..8], &[7, 0, 0, 0, 0, id, 0, 0]);
+            }
+            let line = lines.next().unwrap().unwrap();
+            assert_eq!(
+                line,
+                if id < 3 {
+                    "DfileBatchFinishOk"
+                } else {
+                    "DfileFinishOk"
+                }
+            );
+        }
+        writeln!(peer, "finish").unwrap();
+        assert_eq!(lines.next().unwrap().unwrap(), "finishOK");
+    });
+    let src = tempfile::tempdir().unwrap();
+    let files = (1..=3u8)
+        .map(|id| {
+            let path = src.path().join(id.to_string());
+            fs::write(&path, [id]).unwrap();
+            File {
+                name: format!("{}{id}", "\u{5206}".repeat(90)),
+                path,
+                size: 1,
+                inline: None,
+            }
+        })
+        .collect::<Vec<_>>();
+    let mut progress = Vec::new();
+    let result = send_lan(cmd, port, &files, |done, total| {
+        progress.push((done, total))
+    });
+    script.join().unwrap();
+    result.unwrap();
+    assert_eq!(progress.last(), Some(&(3, 3)));
+    assert!(progress.iter().all(|p| p.1 == 3));
+    assert!(progress.windows(2).all(|w| w[0].0 < w[1].0));
 }
 
 #[test]

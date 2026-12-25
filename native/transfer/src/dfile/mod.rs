@@ -4,7 +4,7 @@
 mod receive;
 mod send;
 mod wire;
-pub(crate) use send::send;
+pub(crate) use send::{send, Event};
 pub(crate) use wire::MAX_FILE_SIZE;
 
 use crate::{dtcp, next_id, Preview};
@@ -28,7 +28,7 @@ use wire::Entry;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(60);
 
 struct Received {
-    remaining: Option<Vec<(String, u64)>>,
+    remaining: Option<HashMap<(String, u64), usize>>,
     count: usize,
     bytes: u64,
     received: u64,
@@ -75,17 +75,19 @@ impl Permit {
             return false;
         }
         if let Some(remaining) = &mut state.remaining {
-            let mut next = remaining.clone();
+            let mut requested = HashMap::new();
             for entry in entries {
-                let Some(i) = next
-                    .iter()
-                    .position(|(name, size)| name == &entry.name && *size == entry.size)
-                else {
+                let key = (entry.name.clone(), entry.size);
+                let available = remaining.get(&key).copied().unwrap_or_default();
+                let n = requested.entry(key).or_insert(0);
+                *n += 1;
+                if *n > available {
                     return false;
-                };
-                next.swap_remove(i);
+                }
             }
-            *remaining = next;
+            for (key, n) in requested {
+                *remaining.get_mut(&key).unwrap() -= n;
+            }
         }
         true
     }
@@ -188,7 +190,11 @@ impl Receiver {
         let mut permit = Permit::anonymous(host);
         if let Some(preview) = preview {
             permit.task = Some(id.to_owned());
-            permit.state.get_mut().unwrap().remaining = Some(preview.files.clone());
+            let mut remaining = HashMap::new();
+            for file in &preview.files {
+                *remaining.entry(file.clone()).or_insert(0) += 1;
+            }
+            permit.state.get_mut().unwrap().remaining = Some(remaining);
         }
         let permit = Arc::new(permit);
         routes.insert(peer, permit.clone());

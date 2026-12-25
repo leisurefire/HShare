@@ -130,7 +130,7 @@ pub(crate) fn encode(session: &str, sender: &str, files: &[File]) -> Result<Vec<
         Ok(())
     }
     ensure!(
-        !files.is_empty() && files.len() <= 1024,
+        !files.is_empty() && files.len() <= 10_000,
         "invalid DFile count"
     );
     let total = files

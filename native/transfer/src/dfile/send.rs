@@ -146,6 +146,7 @@ impl Pacer {
 /// evict the sequential streaming window.
 struct Sender<'a> {
     socket: UdpSocket,
+    session: u16,
     files: &'a [File],
     current: Option<(usize, fs::File)>,
     retry_file: Option<(usize, fs::File)>,
@@ -165,7 +166,7 @@ impl Sender<'_> {
         expected: u8,
         control: &mut impl FnMut() -> Result<()>,
     ) -> Result<()> {
-        let session = u16::from(kind == LIST);
+        let session = if kind == LIST { self.session } else { 0 };
         let frame = packet(kind, session, payload);
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
@@ -226,7 +227,8 @@ impl Sender<'_> {
         if is_retry {
             flags |= 0x04;
         }
-        self.tx_buf[..6].copy_from_slice(&[DATA, flags, 0, 0, 0, 1]);
+        self.tx_buf[..4].copy_from_slice(&[DATA, flags, 0, 0]);
+        self.tx_buf[4..6].copy_from_slice(&self.session.to_be_bytes());
         self.tx_buf[6..8].copy_from_slice(&((6 + len) as u16).to_be_bytes());
         self.tx_buf[8..10].copy_from_slice(&((index + 1) as u16).to_be_bytes());
         self.tx_buf[10..14].copy_from_slice(&seq.to_be_bytes());
@@ -284,7 +286,7 @@ impl Sender<'_> {
         let Ok(p) = decode(&self.rx_buf[..n]) else {
             return false;
         };
-        if p.session != 1 {
+        if p.session != self.session {
             return false;
         }
         match p.kind {
@@ -411,7 +413,7 @@ impl Sender<'_> {
                 Err(e) => return Err(e.into()),
             }
         }
-        let ack = packet(FINISH, 1, &[]);
+        let ack = packet(FINISH, self.session, &[]);
         self.socket.send(&ack)?;
         for _ in 0..2 {
             thread::sleep(Duration::from_millis(2));
@@ -428,16 +430,43 @@ pub(super) fn timeout(err: &io::Error) -> bool {
     )
 }
 
+pub(crate) enum Event {
+    Poll,
+    BatchFinished,
+}
+
+// One LIST fits one datagram. Validate all names before sending the first batch.
+fn batches(files: &[File], mtu: usize) -> Result<Vec<&[File]>> {
+    let mut result = Vec::new();
+    let mut start = 0;
+    let mut used = 10; // datagram header + file count
+    for (i, file) in files.iter().enumerate() {
+        let len = 12 + file.name.len();
+        ensure!(
+            !file.name.is_empty() && len + 10 <= mtu,
+            "DFile name empty or too long for MTU: {}",
+            file.name
+        );
+        if used + len > mtu {
+            result.push(&files[start..i]);
+            start = i;
+            used = 10;
+        }
+        used += len;
+    }
+    result.push(&files[start..]);
+    Ok(result)
+}
+
 pub(crate) fn send(
     local: IpAddr,
     remote: SocketAddr,
     files: &[File],
-    mut control: impl FnMut() -> Result<()>,
+    mut event: impl FnMut(Event) -> Result<()>,
     mut progress: impl FnMut(u64, u64),
 ) -> Result<()> {
-    ensure!((1..=1024).contains(&files.len()), "invalid DFile count");
-    let mut entries = Vec::new();
-    for (i, spec) in files.iter().enumerate() {
+    ensure!((1..=10_000).contains(&files.len()), "invalid DFile count");
+    for spec in files {
         let size = if let Some(data) = &spec.inline {
             data.len() as u64
         } else {
@@ -450,13 +479,7 @@ pub(crate) fn send(
             "invalid file size: {}",
             spec.name
         );
-        entries.push(Entry {
-            id: (i + 1) as u16,
-            size: spec.size,
-            name: spec.name.clone(),
-        });
     }
-    let header = list(&entries)?;
     let _timer = HighResTimer::acquire();
     let socket = UdpSocket::bind((local, 0))?;
     socket.connect(remote)?;
@@ -464,6 +487,7 @@ pub(crate) fn send(
     let _ = SockRef::from(&socket).set_recv_buffer_size(4 << 20);
     let mut sender = Sender {
         socket,
+        session: 1,
         files,
         current: None,
         retry_file: None,
@@ -474,47 +498,72 @@ pub(crate) fn send(
         rx_buf: [0u8; 4096],
         pacer: Pacer::new(),
     };
-    sender.exchange(SETTING, &setting(1472), SETTING, &mut control)?;
-    sender.exchange(LIST, &header, ACK, &mut control)?;
+    sender.exchange(SETTING, &setting(1472), SETTING, &mut || event(Event::Poll))?;
+    let batches = batches(files, sender.stride + 14)?;
     let total = files.iter().map(|f| f.size).sum();
-    let mut complete = vec![false; files.len()];
-    let mut retries = VecDeque::new();
     let (mut sent, mut packets) = (0u64, 0u64);
     let mut last_progress = Instant::now() - PROGRESS_INTERVAL;
 
-    sender.socket.set_nonblocking(true)?;
-    for (i, f) in files.iter().enumerate() {
-        let end = last(f.size, sender.stride);
-        for seq in 0..=end {
-            if packets % 32 == 0 {
-                control()?;
-            }
-            let n = sender.block(i, seq, false)?;
-            sent += n as u64;
-            packets += 1;
-
-            if last_progress.elapsed() >= PROGRESS_INTERVAL || (i + 1 == files.len() && seq == end)
-            {
-                progress(sent, total);
-                last_progress = Instant::now();
-            }
-
-            if packets % 32 == 0 || seq == end {
-                sender.poll_nonblocking(&mut complete, &mut retries);
-                if !retries.is_empty() {
-                    sender.drain_retries(&mut complete, &mut retries, &mut control)?;
+    for (index, &files) in batches.iter().enumerate() {
+        let final_batch = index + 1 == batches.len();
+        sender.session = (index + 1) as u16;
+        sender.files = files;
+        sender.current = None;
+        sender.retry_file = None;
+        sender.base = 0;
+        sender.window.clear();
+        let entries = files
+            .iter()
+            .enumerate()
+            .map(|(i, spec)| Entry {
+                id: (i + 1) as u16,
+                size: spec.size,
+                name: spec.name.clone(),
+            })
+            .collect::<Vec<_>>();
+        let mut control = || event(Event::Poll);
+        sender.exchange(LIST, &list(&entries)?, ACK, &mut control)?;
+        let mut complete = vec![false; files.len()];
+        let mut retries = VecDeque::new();
+        sender.socket.set_nonblocking(true)?;
+        for (i, f) in files.iter().enumerate() {
+            let end = last(f.size, sender.stride);
+            for seq in 0..=end {
+                if packets % 32 == 0 {
+                    control()?;
                 }
-            }
+                let n = sender.block(i, seq, false)?;
+                sent += n as u64;
+                packets += 1;
 
-            if let Some(wait) = sender.pacer.on_sent(n + 14) {
-                sender.poll_nonblocking(&mut complete, &mut retries);
-                if !retries.is_empty() {
-                    sender.drain_retries(&mut complete, &mut retries, &mut control)?;
-                } else {
-                    thread::sleep(wait);
+                if last_progress.elapsed() >= PROGRESS_INTERVAL
+                    || (final_batch && i + 1 == files.len() && seq == end)
+                {
+                    progress(sent, total);
+                    last_progress = Instant::now();
+                }
+
+                if packets % 32 == 0 || seq == end {
+                    sender.poll_nonblocking(&mut complete, &mut retries);
+                    if !retries.is_empty() {
+                        sender.drain_retries(&mut complete, &mut retries, &mut control)?;
+                    }
+                }
+
+                if let Some(wait) = sender.pacer.on_sent(n + 14) {
+                    sender.poll_nonblocking(&mut complete, &mut retries);
+                    if !retries.is_empty() {
+                        sender.drain_retries(&mut complete, &mut retries, &mut control)?;
+                    } else {
+                        thread::sleep(wait);
+                    }
                 }
             }
         }
+        sender.finish(&mut complete, &mut retries, &mut control)?;
+        if !final_batch {
+            event(Event::BatchFinished)?;
+        }
     }
-    sender.finish(&mut complete, &mut retries, &mut control)
+    Ok(())
 }

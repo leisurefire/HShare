@@ -290,8 +290,11 @@ fn sender(
     let remote = SocketAddr::new(peer_ip, target_port);
     notify("sending");
     let mut peer_aborted = false;
-    let control = || {
-        let result = cmd.poll();
+    let control = |event| {
+        let result = match event {
+            dfile::Event::Poll => cmd.poll(),
+            dfile::Event::BatchFinished => cmd.send("DfileBatchFinishOk"),
+        };
         peer_aborted = result.is_err();
         result
     };
