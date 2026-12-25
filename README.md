@@ -19,7 +19,7 @@ Same WLAN uses the [NekoDrop-based LAN module](#license-and-acknowledgments). It
 
 ## Desktop quick start
 
-1. [Download the latest release](https://github.com/leisurefire/HShare/releases/latest) for Windows 10 or 11 x64 with WebView2. Run the `-setup.exe` installer or extract the `-portable.zip` archive and launch `HShare.exe`. Keep `honshare-winrt.exe` and `hshare_lan.dll` beside it. Exit a running copy from the tray before upgrading.
+1. [Download the latest release](https://github.com/leisurefire/HShare/releases/latest) for Windows 10 or 11 x64 with WebView2. Run the `-setup.exe` installer or extract the `-portable.zip` archive and launch `HShare.exe`. The Rust build includes the Windows and Same WLAN modules in the executable. Exit a running copy from the tray before upgrading.
 2. Choose a device, then drop files or folders on the window. **Ctrl+O** adds files, **Ctrl+Shift+O** adds a folder and **Ctrl+Enter** sends. Each folder becomes a ZIP containing its top-level directory and empty subfolders. Allow space for the temporary archive.
 3. Confirm incoming requests in the main window. The default inbox is `%USERPROFILE%\Downloads\HShare`. Closing the window keeps the app in the tray.
 
@@ -35,14 +35,16 @@ See the [desktop guide in Chinese](docs/DESKTOP.md) and [tested configurations](
 
 ## Build on Windows
 
-The desktop build uses Go 1.26 or newer, Rust with the x64 MSVC toolchain, Visual Studio C++ Build Tools, the Windows SDK, .NET Framework 4.x `csc.exe`, Node.js 24, pnpm 11.25.0 and NSIS 3. See the [build notes](docs/HuaweiShare-NOTICE.txt) for tested versions.
+The 0.2.0 codebase uses a Rust workspace, Tauri 2 and the Svelte UI. For the previous release, see the [0.1.15 sources and instructions](https://github.com/leisurefire/HShare/tree/v0.1.15).
+
+The desktop build uses Rust with the x64 MSVC toolchain, Visual Studio C++ Build Tools, the Windows SDK, Node.js 24, pnpm 11.25.0 and NSIS 3. See the [build notes](docs/HuaweiShare-NOTICE.txt) for tested versions.
 
 Run these commands from the repository root. The first two prepare dependencies for a fresh checkout. The packaging script uses the locked Cargo dependencies offline.
 
 ```powershell
-cargo fetch --locked --manifest-path native/lan/Cargo.toml
+cargo fetch --locked --manifest-path native/Cargo.toml --target x86_64-pc-windows-msvc
 pnpm --dir desktop/frontend install --frozen-lockfile
-.\scripts\build-desktop.ps1
+.\scripts\build-desktop.ps1 -Test -IncludeCLI
 ```
 
 The portable folder and installer appear in `release\`. If NSIS is outside the search path, pass `-MakeNSIS` with the full path to `makensis.exe`. The version comes from [package.json](desktop/frontend/package.json).
@@ -51,11 +53,11 @@ The portable folder and installer appear in `release\`. If NSIS is outside the s
 
 [GitHub Actions](https://github.com/leisurefire/HShare/actions/workflows/windows.yml) tests and builds Windows x64 packages on pushes and pull requests to `main` and on manual runs. The `windows-amd64` artifact is kept for 14 days.
 
-To publish, update the package version and [release notes](docs/RELEASE_NOTES.md), then push a matching tag such as `v0.1.15` on the tested commit. Only a tag push publishes the installer, portable ZIP, CLI ZIP and `SHA256SUMS` after all checks pass.
+To publish, update the version in both `native/app/Cargo.toml` and `desktop/frontend/package.json`, refresh `native/Cargo.lock`, update [release notes](docs/RELEASE_NOTES.md), then push a matching tag such as `v0.2.0` on the tested commit. Only a tag push publishes the installer, portable ZIP, CLI ZIP and `SHA256SUMS` after all checks pass.
 
 ### CLI and local web interface
 
-Exit the desktop app before starting a standalone peer. Build the CLI and WinRT bridge with Go and the Windows C# compiler.
+Exit the desktop app before starting a standalone peer. The command-line executable includes WinRT support.
 
 ```powershell
 .\scripts\build.ps1
@@ -89,11 +91,10 @@ Use `-drivers-dir` only for trusted optional components. `receive` always enable
 
 ### Tests
 
-After building the frontend, run the Go suites from the repository root. The desktop is a separate Go module.
+The build above runs the Rust tests and the frontend check. To run these separately after building the frontend, use the following commands.
 
 ```powershell
-go test ./cmd/... ./internal/...
-go -C desktop test ./...
+cargo test --manifest-path native/Cargo.toml --workspace --locked --offline
 pnpm --dir desktop/frontend run check
 ```
 

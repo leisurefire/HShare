@@ -2,14 +2,14 @@
  import {tr,locale,separator,count,incoming} from './i18n'
  import Files from './Files.svelte'
  import {onMount} from 'svelte'
- import {Events} from '/wails/runtime.js'
+ import {Events} from './runtime'
  import Profile from './Profile.svelte'
  import Settings from './Settings.svelte'
  import Icon from './Icon.svelte'
  import logo from '../icon.png'
  import {call,currentStatus,radioMode,errorMessage,type Model} from './model'
  const panel=new URLSearchParams(location.search).get('panel')
- let model=$state<Model>(), target=$state(''), text=$state(''), writing=$state(false), sending=$state(false), problem=$state(''), notice=$state('')
+ let model=$state.raw<Model>(), target=$state(''), text=$state(''), writing=$state(false), sending=$state(false), problem=$state(''), notice=$state('')
  let radio=$derived(model?.Radio),conflict=$derived(!!model?.Check.Conflicts?.length)
  let busy=$derived(!!model?.Working),scanning=$state(false)
  let mode=$derived(radioMode(radio)),current=$derived(currentStatus(model))
@@ -40,6 +40,14 @@
   const id=++seq
   try{const data=await call<Model>('Snapshot'); if(id!==seq)return
    if(data.LAN!==model?.LAN){target='';writing=false}
+   // Retain immutable completed rows while another transfer reports progress.
+   if(model?.Tasks?.length && data.Tasks?.length){
+    const previous=new Map(model.Tasks.map(t=>[t.id,t]))
+    data.Tasks=data.Tasks.map(t=>{
+     const old=previous.get(t.id)
+     return old&&old.state==='done'&&t.state==='done'&&old.sha256===t.sha256&&old.contentMatch===t.contentMatch?old:t
+    })
+   }
    model=data
    if(target&&!data.Peers?.some(p=>p.Key===target)){
     const same=data.Peers?.filter(p=>p.bleSummary&&'ble:'+p.bleSummary===target)
@@ -80,7 +88,7 @@
 {:else}
 <div class="shell" class:mica={model?.Mica} inert={!!request||!!model?.Message}>
  <header>
-  <div class="brand"><img src={logo} draggable="false" width="29" height="29" alt=""/>HShare</div>
+  <div class="brand" data-tauri-drag-region><img src={logo} draggable="false" width="29" height="29" alt=""/>HShare</div>
    <nav class="modes" aria-label={tr('发送内容')}>
     <button class="pivot" class:on={!writing} aria-pressed={!writing} onclick={()=>writing=false} disabled={sending}><Icon k="file" w={17}/>{tr('文件')}</button>
     <button class="pivot" class:on={writing} aria-pressed={writing} onclick={()=>writing=true} disabled={sending||!!model?.LAN} title={model?.LAN?tr('同 WLAN 仅支持文件传输'):tr('文字')}><Icon k="text" w={17}/>{tr('文字')}</button>

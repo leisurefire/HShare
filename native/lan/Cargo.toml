@@ -6,12 +6,7 @@ license = "GPL-3.0-only"
 publish = false
 
 [lib]
-crate-type = ["cdylib"]
-
-[profile.release]
-lto = "thin"
-strip = "symbols"
-codegen-units = 1
+crate-type = ["rlib"]
 
 [dependencies]
 aes-gcm = "0.10"

@@ -1,0 +1,48 @@
+[package]
+name = "hshare"
+version = "0.2.0"
+edition = "2021"
+publish = false
+license = "GPL-3.0-only"
+default-run = "HShare"
+
+[[bin]]
+name = "HShare"
+path = "src/main.rs"
+
+[[bin]]
+name = "honshare"
+path = "src/cli.rs"
+
+[build-dependencies]
+tauri-build = "=2.8.1"
+
+[dependencies]
+tauri = { version = "=2.13.1", features = ["tray-icon","image-png","custom-protocol"] }
+tauri-plugin-single-instance = "=2.5.2"
+rfd = "=0.18.0"
+hshare-common = {path="../common"}
+hshare-lan = {path="../lan"}
+tokio = {version="1",features=["rt","net","time","sync"]}
+serde_json = {version="1",features=["preserve_order"]}
+serde = {version="1",features=["derive"]}
+chrono = "0.4"
+hex = "0.4"
+sha2 = "0.10"
+uuid = { version="1",features=["v4"] }
+socket2 = {version="0.6",features=["all"]}
+tempfile = "3"
+zip = {version="=4.6.1",default-features=false,features=["deflate"]}
+walkdir = "2"
+url = "2"
+httparse = "1"
+windows-sys = { version="0.61",features=["Win32_System_Diagnostics_ToolHelp","Win32_Storage_FileSystem","Win32_Globalization","Win32_UI_WindowsAndMessaging","Win32_Graphics_Gdi","Win32_UI_Shell","Win32_UI_Controls","Win32_UI_HiDpi","Win32_Graphics_Dwm","Win32_System_Threading","Win32_System_SystemInformation","Win32_System_Services"] }
+windows = {version="0.62.2",features=["UI_Notifications","Data_Xml_Dom","Foundation","Foundation_Collections"]}
+
+hshare-session = { path="../session" }
+hshare-transfer = { path="../transfer" }
+multer = "=3.1.0"
+futures-util = "0.3"
+bytes = "1"
+
+windows-registry = "0.6"

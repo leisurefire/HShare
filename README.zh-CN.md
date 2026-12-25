@@ -19,7 +19,7 @@ HShare 让 Windows 电脑与附近的荣耀分享、华为分享设备互传文�
 
 ## 快速开始
 
-1. 从 [最新版本](https://github.com/leisurefire/HShare/releases/latest) 下载安装包或便携版。在装有 WebView2 的 Windows 10 或 11 x64 上运行 `-setup.exe` 安装包，或解压 `-portable.zip` 后运行 `HShare.exe`。请将 `honshare-winrt.exe`、`hshare_lan.dll` 与主程序放在同一目录。升级前先从托盘退出旧版。
+1. 从 [最新版本](https://github.com/leisurefire/HShare/releases/latest) 下载安装包或便携版。在装有 WebView2 的 Windows 10 或 11 x64 上运行 `-setup.exe` 安装包，或解压 `-portable.zip` 后运行 `HShare.exe`。Rust 版已将 Windows 接口和同 WLAN 模块编入主程序。升级前先从托盘退出旧版。
 2. 选择设备，将文件或文件夹拖入窗口。也可用 **Ctrl+O** 选择文件、**Ctrl+Shift+O** 选择文件夹、**Ctrl+Enter** 发送。每个文件夹单独打包为 ZIP，保留最外层目录和空目录，请预留临时磁盘空间。
 3. 收件时核对发送人和文件信息。默认接收目录为 `%USERPROFILE%\Downloads\HShare`。关闭主窗口后会继续在托盘运行。
 
@@ -33,14 +33,16 @@ HShare 让 Windows 电脑与附近的荣耀分享、华为分享设备互传文�
 
 ## 在 Windows 上构建
 
-桌面版需要 Go 1.26 或更高版本、Rust x64 MSVC 工具链、Visual Studio C++ 生成工具、Windows SDK、.NET Framework 4.x 的 `csc.exe`、Node.js 24、pnpm 11.25.0 和 NSIS 3。已使用的工具版本见[构建说明](docs/HuaweiShare-NOTICE.txt)。
+`0.2.0` 使用 Rust 工作区和 Tauri 2，保留 Svelte 界面。仓库里的旧版构建说明见 [v0.1.15](https://github.com/leisurefire/HShare/tree/v0.1.15)。
+
+桌面版需要 Rust x64 MSVC 工具链、Visual Studio C++ 生成工具、Windows SDK、Node.js 24、pnpm 11.25.0 和 NSIS 3。已使用的工具版本见[构建说明](docs/HuaweiShare-NOTICE.txt)。
 
 在仓库根目录执行以下命令。前两条用于首次准备依赖，打包脚本会离线使用锁定的 Rust 依赖。
 
 ```powershell
-cargo fetch --locked --manifest-path native/lan/Cargo.toml
+cargo fetch --locked --manifest-path native/Cargo.toml --target x86_64-pc-windows-msvc
 pnpm --dir desktop/frontend install --frozen-lockfile
-.\scripts\build-desktop.ps1
+.\scripts\build-desktop.ps1 -Test -IncludeCLI
 ```
 
 便携版和安装包输出到 `release\`。若脚本找不到 NSIS，可用 `-MakeNSIS` 指定 `makensis.exe` 完整路径。版本号取自 [package.json](desktop/frontend/package.json)。
@@ -49,11 +51,11 @@ pnpm --dir desktop/frontend install --frozen-lockfile
 
 向 `main` 推送、提交到 `main` 的 PR 和手动运行都会触发 [GitHub Actions](https://github.com/leisurefire/HShare/actions/workflows/windows.yml) 测试并构建 Windows x64 版本。`windows-amd64` 构建产物保留 14 天。
 
-发布前更新项目版本号和[更新记录](docs/RELEASE_NOTES.md)，再为通过测试的提交推送对应标签，例如 `v0.1.15`。只有推送匹配的版本标签且全部检查通过后，才会自动发布安装包、便携版 ZIP、命令行 ZIP 和 `SHA256SUMS`。
+发布前同步更新 `native/app/Cargo.toml`、`desktop/frontend/package.json` 中的版本号、`native/Cargo.lock` 和[更新记录](docs/RELEASE_NOTES.md)，再为通过测试的提交推送对应标签，例如 `v0.2.0`。只有推送匹配的版本标签且全部检查通过后，才会自动发布安装包、便携版 ZIP、命令行 ZIP 和 `SHA256SUMS`。
 
 ### 命令行和本地网页
 
-先从托盘退出桌面应用，避免端口冲突。以下命令构建命令行工具和 WinRT 桥接程序，再启动[本地网页](http://127.0.0.1:8640)。
+先从托盘退出桌面应用，避免端口冲突。以下命令构建内置 WinRT 的命令行工具，再启动[本地网页](http://127.0.0.1:8640)。
 
 ```powershell
 .\scripts\build.ps1
@@ -73,11 +75,10 @@ pnpm --dir desktop/frontend install --frozen-lockfile
 
 ### 测试
 
-完成前端构建后，在仓库根目录分别运行两个 Go 模块的测试和前端检查。
+上述脚本已包含测试。完成前端构建后，也可在仓库根目录单独运行 Rust 测试和前端检查。
 
 ```powershell
-go test ./cmd/... ./internal/...
-go -C desktop test ./...
+cargo test --manifest-path native/Cargo.toml --workspace --locked --offline
 pnpm --dir desktop/frontend run check
 ```
 

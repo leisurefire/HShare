@@ -1,0 +1,353 @@
+//! HONOR device_discover and share_discover, plus the companion LAN beacon.
+use crate::{port, s, Core};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use socket2::{Domain, Socket, Type};
+use std::{
+    io,
+    net::{Ipv4Addr, TcpListener, UdpSocket},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    thread,
+    time::Duration,
+};
+
+pub fn summary(seed: &str) -> String {
+    hex::encode(&Sha256::digest(format!("honshare-summary:{seed}"))[..16])
+}
+pub fn udid(summary: &str) -> String {
+    hex::encode_upper(Sha256::digest(format!("honshare-udid:{summary}")))
+}
+fn hash(seed: &str) -> String {
+    hex::encode_upper(&Sha256::digest(seed)[..8])
+}
+fn fnv(s: &str) -> u32 {
+    s.bytes()
+        .fold(2166136261, |h, b| (h ^ b as u32).wrapping_mul(16777619))
+}
+fn token(summary: &str) -> String {
+    let bytes = hex::decode(summary).unwrap_or_default();
+    hex::encode_upper(bytes.get(..6).unwrap_or(&Sha256::digest(summary)[..6]))
+}
+
+fn coap(path: &str, id: u16, method: u8, body: &[u8]) -> Vec<u8> {
+    let mut v = vec![0x50, method];
+    v.extend(id.to_be_bytes());
+    if path.len() >= 13 {
+        v.extend([0xbd, (path.len() - 13) as u8])
+    } else {
+        v.push(0xb0 | path.len() as u8)
+    }
+    v.extend(path.as_bytes());
+    v.push(255);
+    v.extend(body);
+    v
+}
+fn payload<'a>(packet: &'a [u8], path: &str) -> Option<&'a [u8]> {
+    if packet.len() < 5 || packet[0] >> 6 != 1 || packet[0] & 15 > 8 {
+        return None;
+    }
+    let mut i = 4 + (packet[0] & 15) as usize;
+    let mut key = 0usize;
+    let mut matched = false;
+    while i < packet.len() {
+        let opt = packet[i];
+        i += 1;
+        if opt == 255 {
+            return matched.then_some(&packet[i..]);
+        }
+        let mut read = |n: u8| -> Option<usize> {
+            Some(match n {
+                13 => {
+                    i += 1;
+                    13 + *packet.get(i - 1)? as usize
+                }
+                14 => {
+                    i += 2;
+                    269 + u16::from_be_bytes(packet.get(i - 2..i)?.try_into().ok()?) as usize
+                }
+                15 => return None,
+                n => n as usize,
+            })
+        };
+        key += read(opt >> 4)?;
+        let len = read(opt & 15)?;
+        if key == 11 && packet.get(i..i + len)?.ends_with(path.as_bytes()) {
+            matched = true
+        }
+        i += len;
+    }
+    None
+}
+const PREFIX: &str = "7F19530059617001007101007205484F4E4F527306";
+fn frames(c: &Value, ip: Ipv4Addr, mid: u16) -> [Vec<u8>; 3] {
+    let id = s(c, "udid");
+    let name = s(c, "nickname");
+    let active = c["active"] == true;
+    let score = if active { 100 } else { 14 };
+    let h = hash(id);
+    let iph = &hash(&ip.to_string())[..8];
+    let rand = fnv(s(c, "summary")) % 60000;
+    let p = port(c, "tcp");
+    let service=format!("gId:52,nId:{h},nType:0C,cScore:0,nScore:{score},EID:0,ENID:,ENSC:0,ENTY:,unLock:true,account:BFDE17,coapType:1,port:{p},ipHash:{iph},appActive:{active},sleepModeInterval:0,isCloudConn:true,coapRandom:{rand},");
+    let did = format!("{{\n\"UDID\": \"{id}\"\n}}");
+    let mut full = json!({"capabilityBitmap":[50331712],"coapUri":format!("coap://{ip}/device_discover"),"deviceHash":h,"deviceId":did,"devicename":name,"hicomversion":"2.1.0.0","mode":1,"serviceData":service});
+    if s(c, "device_hash").len() == 40 {
+        full["extendServiceData"] = json!(format!(
+            "summary:{},nbVer:9,OH:1,abl:31",
+            s(c, "device_hash")
+        ))
+    }
+    full["type"] = json!(12);
+    full["wlanIp"] = json!(ip);
+    let mut bytes = serde_json::to_vec(&full).unwrap();
+    bytes.push(0);
+    let compact=format!("{{\n\"capabilityBitmap\": [\n0\n],\n\"deviceHash\": \"\",\n\"deviceId\": {},\n\"devicename\": {},\n\"hicomversion\": \"2.1.0.0\",\n\"mode\": 1,\n\"serviceData\": \"port:{p},castPlus:cust\",\n\"type\": 12,\n\"wlanIp\": \"{ip}\"\n}}",json!(did),json!(name));
+    let share = format!(
+        "{PREFIX}{}{}",
+        token(s(c, "summary")),
+        hex::encode_upper(name)
+    );
+    [
+        coap("device_discover", mid, 2, &bytes),
+        coap(
+            &format!("coap://{ip}/device_discover"),
+            mid.wrapping_add(1),
+            2,
+            compact.as_bytes(),
+        ),
+        coap("share_discover", mid.wrapping_add(2), 1, share.as_bytes()),
+    ]
+}
+fn field<'a>(data: &'a str, k: &str) -> &'a str {
+    data.split(',')
+        .filter_map(|p| p.split_once(':').or_else(|| p.split_once('=')))
+        .find(|(name, _)| name.trim() == k)
+        .map(|(_, v)| v.trim())
+        .unwrap_or("")
+}
+fn parse(packet: &[u8], kind: u16, ip: &str) -> Option<Value> {
+    if kind == 5700 {
+        let data = payload(packet, "share_discover")?;
+        let raw = hex::decode(data).unwrap_or_else(|_| data.to_vec());
+        if raw.len() > 128 || raw.len() < 27 || raw[0] != 127 || &raw[14..19] != b"HONOR" {
+            return None;
+        }
+        let label = std::str::from_utf8(&raw[27..]).ok()?.trim_end_matches('\0');
+        let (name, hints) = label
+            .split_once(":dtcp=")
+            .map(|(n, _)| (n, &label[n.len() + 1..]))
+            .unwrap_or((label, ""));
+        return Some(
+            json!({"ip":ip,"nickname":name,"btname":name,"deviceType":3,"summary":hash(&format!("share:{name}")),"port":16778,"dtcpPort":field(hints,"dtcp").parse::<u16>().unwrap_or(0),"dfilePort":field(hints,"dfile").parse::<u16>().unwrap_or(0)}),
+        );
+    }
+    if kind != 5684 {
+        let mut d: Value = serde_json::from_slice(packet).ok()?;
+        if d["magic"] != "HONORSHARE/1"
+            || d["protoVersion"] != 2
+            || d["shareProto"] != "honorshare"
+            || port(&d, "port") == 0
+        {
+            return None;
+        }
+        // A network announcement must never inject a Bluetooth address.
+        let mut clean = json!({"ip":ip});
+        for k in [
+            "summary",
+            "nickname",
+            "btname",
+            "deviceType",
+            "port",
+            "udpPort",
+            "udid",
+            "dtcpPort",
+            "dfilePort",
+            "bleSummary",
+            "deviceHash",
+            "shareProto",
+            "magic",
+            "protoVersion",
+        ] {
+            if !d[k].is_null() {
+                clean[k] = d[k].take()
+            }
+        }
+        return Some(clean);
+    }
+    let raw = payload(packet, "device_discover")?;
+    let data: Value =
+        serde_json::from_str(std::str::from_utf8(raw).ok()?.trim_matches('\0')).ok()?;
+    let id = s(&data, "deviceId");
+    let obj = serde_json::from_str::<Value>(id).unwrap_or_default();
+    let uid = obj["UDID"].as_str().unwrap_or(id);
+    let mut summary = s(&data, "deviceHash").to_owned();
+    if summary.is_empty() {
+        summary = hash(uid)
+    }
+    let service = s(&data, "serviceData");
+    let device_hash = field(s(&data, "extendServiceData"), "summary");
+    let name = s(&data, "devicename");
+    Some(
+        json!({"ip":ip,"port":field(service,"port").parse::<u16>().ok().filter(|v|*v>0).unwrap_or(16778),"udid":uid,"summary":summary,"nickname":name,"btname":name,"deviceType":if data["type"]==14{0}else{3},"dtcpPort":field(service,"dtcp").parse::<u16>().unwrap_or(0),"dfilePort":field(service,"dfile").parse::<u16>().unwrap_or(0),"deviceHash":if device_hash.len()==40{device_hash}else{""}}),
+    )
+}
+pub fn info(c: &Value) -> Value {
+    json!({"magic":"HONORSHARE/1","protoVersion":2,"shareProto":"honorshare","summary":c["summary"],"btname":c["device"],"nickname":c["nickname"],"udid":c["udid"],"bleSummary":token(s(c,"summary")),"deviceType":c["type"],"port":c["tcp"],"udpPort":c["udp"],"dtcpPort":c["dtcp"],"dfilePort":c["dfile"]})
+}
+fn udp(port: u16) -> io::Result<UdpSocket> {
+    let sock = Socket::new(Domain::IPV4, Type::DGRAM, None)?;
+    sock.set_reuse_address(true)?;
+    sock.set_broadcast(true)?;
+    sock.bind(&std::net::SocketAddr::from(([0, 0, 0, 0], port)).into())?;
+    sock.set_read_timeout(Some(Duration::from_millis(300)))?;
+    Ok(sock.into())
+}
+pub struct Discovery {
+    stop: Arc<AtomicBool>,
+    workers: Vec<thread::JoinHandle<()>>,
+}
+impl Drop for Discovery {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        for worker in self.workers.drain(..) {
+            let _ = worker.join();
+        }
+    }
+}
+impl Discovery {
+    pub fn start(core: &Arc<Core>) -> io::Result<Self> {
+        let config = core.config();
+        let tcp = TcpListener::bind((Ipv4Addr::UNSPECIFIED, port(&config, "tcp")))?;
+        tcp.set_nonblocking(true)?;
+        let beacon = udp(port(&config, "udp"))?;
+        let mut inputs = vec![(beacon.try_clone()?, 0)];
+        if config["coap"] == true {
+            for p in [5684, 5700] {
+                inputs.push((udp(p)?, p))
+            }
+        }
+        {
+            let mut data = core.data.lock().unwrap();
+            data.cfg["tcp"] = json!(tcp.local_addr()?.port());
+            data.cfg["udp"] = json!(beacon.local_addr()?.port());
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut workers = Vec::new();
+        for (listener, kind) in inputs {
+            let stop = stop.clone();
+            let core = core.clone();
+            workers.push(thread::spawn(move || {
+                let mut bytes = [0; 8192];
+                while !stop.load(Ordering::Acquire) {
+                    let Ok((len, src)) = listener.recv_from(&mut bytes) else {
+                        continue;
+                    };
+                    let ip = src.ip().to_string();
+                    let Some(d) = parse(&bytes[..len], kind, &ip) else {
+                        continue;
+                    };
+                    let cfg = core.config();
+                    if s(&d, "nickname").is_empty()
+                        || d["summary"] == cfg["summary"]
+                        || d["udid"] == cfg["udid"]
+                        || (d["nickname"] == cfg["nickname"]
+                            && (kind == 5700
+                                || hshare_common::networks().iter().any(|a| a["Address"] == ip)))
+                    {
+                        continue;
+                    }
+                    core.event("peer", d)
+                }
+            }));
+        }
+        let host = core.host();
+        let state = core.clone();
+        let halt = stop.clone();
+        workers.push(thread::spawn(move || {
+            let mut mid = 0u16;
+            let mut tick = 0;
+            while !halt.load(Ordering::Acquire) {
+                while let Ok((cmd, _)) = tcp.accept() {
+                    if halt.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let host = host.clone();
+                    thread::spawn(move || {
+                        if let Err(e) = hshare_transfer::receive_legacy(cmd, &host) {
+                            (host.event)("error", json!(e))
+                        }
+                    });
+                }
+                if tick % 10 == 0 || tick % 15 == 0 || state.rescan.swap(false, Ordering::AcqRel) {
+                    let mut c = state.config();
+                    let now = tick % 10 != 0 && tick % 15 != 0;
+                    if !c["hidden"].as_bool().unwrap_or(true)
+                        && !c["wlan"].as_bool().unwrap_or(false)
+                    {
+                        if tick % 15 == 0 || now {
+                            let data = info(&c).to_string();
+                            let _ = beacon
+                                .send_to(data.as_bytes(), (Ipv4Addr::BROADCAST, port(&c, "udp")));
+                        }
+                        if c["coap"] == true && (tick % 10 == 0 || now) {
+                            c["device_hash"] = state.radio_info()["device_hash"].clone();
+                            for net in hshare_common::networks() {
+                                let Ok(ip) = s(&net, "Address").parse::<Ipv4Addr>() else {
+                                    continue;
+                                };
+                                let broadcast = Ipv4Addr::from(
+                                    u32::from(ip) | (u32::MAX >> port(&net, "Prefix")),
+                                );
+                                for (data, p) in frames(&c, ip, mid).iter().zip([5684, 5684, 5700])
+                                {
+                                    if let Ok(sock) = UdpSocket::bind((ip, 0)) {
+                                        let _ = sock.set_broadcast(true);
+                                        for dst in [broadcast, Ipv4Addr::BROADCAST] {
+                                            let _ = sock.send_to(data, (dst, p));
+                                        }
+                                    }
+                                }
+                                mid = mid.wrapping_add(3)
+                            }
+                        }
+                    }
+                    if state.data.lock().unwrap().peers.expire() {
+                        state.mark()
+                    }
+                }
+                thread::sleep(Duration::from_millis(100));
+                tick = (tick + 1) % 30;
+            }
+        }));
+        Ok(Self { stop, workers })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn coap_both_forms_and_hex() {
+        let c = json!({"nickname":"测试电脑","summary":"aabbccddeeff","udid":"abc","tcp":5454,"active":true});
+        let packets = frames(&c, "192.168.1.10".parse().unwrap(), 65535);
+        for (packet, p) in packets.iter().zip([5684, 5684, 5700]) {
+            if p == 5700 {
+                assert!(payload(packet, "share_discover")
+                    .unwrap()
+                    .starts_with(b"7F19530059617001007101007205484F4E4F527306AABBCCDDEEFF"));
+            }
+            let device = parse(packet, p, "192.168.1.10").unwrap();
+            assert_eq!(device["nickname"], "测试电脑");
+            if p == 5684 {
+                assert_eq!(device["port"], 5454);
+                assert_eq!(device["udid"], "abc")
+            }
+            for n in 0..packet.len() {
+                let _ = parse(&packet[..n], p, "127.0.0.1");
+            }
+        }
+    }
+}

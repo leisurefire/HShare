@@ -23,16 +23,16 @@ use tokio::{
 };
 use uuid::Uuid;
 
-pub struct Events(pub std::sync::mpsc::SyncSender<Vec<u8>>);
+pub struct Events(pub std::sync::mpsc::SyncSender<Value>);
 impl Events {
     fn emit(&self, event: &str, mut data: Value) {
         data["event"] = event.into();
         data["protocol"] = "huawei".into();
-        let bytes = data.to_string().into_bytes();
+
         if event == "incoming" || data["state"] == "sending" {
-            let _ = self.0.try_send(bytes);
+            let _ = self.0.try_send(data);
         } else {
-            let _ = self.0.send(bytes);
+            let _ = self.0.send(data);
         }
     }
 }

@@ -1,0 +1,5 @@
+{
+  "identifier": "desktop",
+  "windows": ["main","settings","profile"],
+  "permissions": ["core:event:allow-listen","core:event:allow-unlisten","core:window:allow-close","core:window:allow-start-dragging"]
+}

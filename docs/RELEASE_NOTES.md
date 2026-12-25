@@ -1,5 +1,11 @@
 # HShare release notes
 
+## HShare desktop 0.2.0 (migration build)
+
+- The Windows desktop and CLI now use a shared Rust implementation. Tauri 2 hosts the Svelte interface. The desktop executable includes WinRT and the Same WLAN engine.
+- Profile, visibility, receive permission, full-screen protection and discovery preferences continue to use the existing HShare files. Close the previous version from the tray before switching builds.
+- Cross-version loopback tests cover legacy file and text transfers and DTCP/DFile transfers in both directions with v0.1.15. Software tests do not establish compatibility with each Bluetooth adapter or phone. The hardware observations below apply to their original versions.
+
 ## HShare desktop 0.1.15
 
 - The discovery settings, tray, and diagnostics distinguish Intel, Realtek, Qualcomm and MediaTek drivers. Realtek driver and DLL modes are separate. Windows compatibility remains the desktop default.

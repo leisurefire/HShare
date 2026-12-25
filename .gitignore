@@ -5,6 +5,8 @@
 /desktop/frontend/dist/
 /desktop/frontend/node_modules/
 /native/lan/target/
+/native/*/target/
+/native/*/gen/
 *.log
 .env
 .env.*

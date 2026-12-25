@@ -1,6 +1,6 @@
 <script lang="ts">
  import {tr,separator} from './i18n'
- import {Window,Events} from '/wails/runtime.js'
+ import {Window,Events} from './runtime'
  import {onMount} from 'svelte'
  import Icon from './Icon.svelte'
  import {version} from './package.json'
@@ -105,7 +105,7 @@
  }
 }}/>
 <div class="panel" class:mica={model.Mica}>
- <h1><Icon k="gear" w={20}/>{tr('设置')}</h1>
+ <h1 data-tauri-drag-region><Icon k="gear" w={20}/>{tr('设置')}</h1>
  <nav aria-label={tr('设置')}>
   {#each pages as [id,label,glyph]}
    <button class:on={page===id} aria-pressed={page===id} onclick={()=>navigate(id)}><Icon k={glyph} w={16}/>{label}</button>

@@ -52,8 +52,8 @@ small{font-size:12px;color:var(--muted)}
 aside,main,.editor,.modal,.panel,.compose{display:flex;flex-direction:column;min-height:0;min-width:0}
 aside{padding:0 16px 16px;gap:10px}
 .brand,.local,.label,.device,.settings,.attention,header,nav,.row,.filebar,.actions,.empty,.task,.line,.choice,footer,.toast,.name-preview,.history-title,h1{display:flex;align-items:center;gap:10px}
-header,h1{--wails-draggable:drag}
-.modes{--wails-draggable:no-drag}
+
+
 header{grid-column:1/-1;padding:0 24px;position:relative}
 .brand{font:600 19px "Segoe UI Variable Display","Segoe UI",sans-serif;letter-spacing:-.45px}
 nav{gap:4px}

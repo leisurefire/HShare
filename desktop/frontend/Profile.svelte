@@ -1,6 +1,6 @@
 <script lang="ts">
  import {tr,locale} from './i18n'
- import {Window} from '/wails/runtime.js'
+ import {Window} from './runtime'
  import {onMount} from 'svelte'
  import Icon from './Icon.svelte'
  import {call,type Model} from './model'
@@ -29,7 +29,7 @@
 </script>
 <svelte:window onkeydown={e=>{if(e.key==='Escape'&&!busy)Window.Close()}}/>
 <div class="panel" class:mica={model.Mica}>
- <h1><Icon k="pc" w={20}/>{tr('本机资料')}</h1>
+ <h1 data-tauri-drag-region><Icon k="pc" w={20}/>{tr('本机资料')}</h1>
   <div class="panelbody profile">
    <div class="name-preview">
     <span class="computer"><Icon k={'pc'} w={32}/></span>

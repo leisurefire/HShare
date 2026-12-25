@@ -2,7 +2,7 @@ name: Windows build and release
 
 on:
   push:
-    branches: [main]
+    branches: [main, rust-migration]
     tags: ['v*']
   pull_request:
     branches: [main]
@@ -14,7 +14,7 @@ permissions:
 jobs:
   build:
     runs-on: windows-2025
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -29,10 +29,6 @@ jobs:
           }
           "VERSION=$version" >> $env:GITHUB_ENV
 
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version: '1.27.5'
-          cache-dependency-path: desktop/go.sum
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
@@ -46,39 +42,34 @@ jobs:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
-          key: cargo-windows-${{ hashFiles('native/lan/Cargo.lock') }}
+          key: cargo-windows-${{ hashFiles('native/Cargo.lock') }}
 
       - name: Prepare Windows build dependencies
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           choco install nsis --version=3.11.0 --yes --no-progress
           rustc -Vv
-          cargo fetch --locked --manifest-path native/lan/Cargo.toml
+          cargo fetch --locked --manifest-path native/Cargo.toml --target x86_64-pc-windows-msvc
           pnpm --dir desktop/frontend install --frozen-lockfile
 
-      - name: Test Go core and Rust LAN library
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $true
-          go test ./cmd/... ./internal/...
-          cargo test --locked --offline --manifest-path native/lan/Cargo.toml
-
-      - name: Check frontend and build desktop installer
-        run: ./scripts/build-desktop.ps1 -MakeNSIS "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
-
-      - name: Test desktop with packaged LAN library
-        run: |
-          $env:HSHARE_LAN_LIBRARY = "$PWD\release\HShare-$env:VERSION-windows-amd64\hshare_lan.dll"
-          go -C desktop test -count=1 ./...
+      - name: Check Svelte, test Rust workspace and build Windows packages
+        run: ./scripts/build-desktop.ps1 -Test -IncludeCLI -MakeNSIS "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
 
       - name: Package desktop and CLI
         run: |
           $base = "HShare-$env:VERSION-windows-amd64"
           $desktop = "release/$base"
           $cli = "release/honshare-$env:VERSION-windows-amd64"
-          New-Item -ItemType Directory -Path dist, $cli | Out-Null
-          go build -ldflags "-s -w" -o "$cli/honshare.exe" ./cmd/honshare
-          if ($LASTEXITCODE) { throw 'CLI build failed' }
-          Copy-Item "$desktop/honshare-winrt.exe", "$desktop/GPL-3.0.txt", "$desktop/HShare-source.zip", README.md, README.zh-CN.md $cli
+          New-Item -ItemType Directory -Path dist | Out-Null
+          foreach ($file in "$desktop/HShare.exe", "$cli/honshare.exe", "$desktop/HShare-source.zip", "$cli/HShare-source.zip") {
+            if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing package file $file" }
+          }
+          $source = [IO.Compression.ZipFile]::OpenRead((Resolve-Path "$desktop/HShare-source.zip").Path)
+          try {
+            $missing = git ls-files .cargo native desktop scripts docs LICENSE README.md README.zh-CN.md |
+              Where-Object { !$source.GetEntry($_) }
+            if ($missing) { throw "Missing source files $missing" }
+          } finally { $source.Dispose() }
           Copy-Item "$desktop-setup.exe" dist
           Compress-Archive -LiteralPath $desktop -DestinationPath "dist/$base-portable.zip"
           Compress-Archive -LiteralPath $cli -DestinationPath "dist/$(Split-Path $cli -Leaf).zip"

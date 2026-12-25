@@ -1,5 +1,7 @@
 # HPM 逆向分析与 HShare 整合实施方案
 
+> 本文保留 0.1.x 的设计记录和当时的代码路径。0.2.0 的 Windows 接口位于 `native/radio`，协商与发现分别位于 `native/session` 和 `native/app`，文件收发位于 `native/transfer`。当前构建命令见 [README](../README.zh-CN.md)。
+
 > 日期：2026-12-24
 > 范围：`HPM/` 目录四款官方安装包协议与驱动机制分析，以及面向 HShare 的 P0 / P1 / P2 全量整合与外置驱动组件方案。
 

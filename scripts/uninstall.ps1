@@ -3,7 +3,7 @@ $dir=Join-Path $env:LOCALAPPDATA 'Programs\HShare'
 if($PSScriptRoot -ne $dir -or ((Get-Item -LiteralPath $dir).Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'Unexpected install path'}
 if(Get-Process -Name HShare -ErrorAction SilentlyContinue){throw 'Please quit HShare from the tray first.'}
 $hashes=Get-Content -LiteralPath "$dir\HShare.install.json" -Raw|ConvertFrom-Json
-$files='HShare.exe','honshare-winrt.exe','icon.ico','uninstall.ps1','hshare_lan.dll','HShare-source.zip','GPL-3.0.txt','HuaweiShare-NOTICE.txt'
+$files='HShare.exe','icon.ico','uninstall.ps1','HShare-source.zip','GPL-3.0.txt','HuaweiShare-NOTICE.txt'
 foreach($file in $files){
  if((Get-FileHash -LiteralPath "$dir\$file").Hash -ne $hashes.$file){throw "Modified file: $file"}
 }

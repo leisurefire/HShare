@@ -20,14 +20,13 @@ respective licenses.
 https://github.com/zheznanohana/nekodrop/tree/33795c98d182fb711299902525b54431923dcd03/rust/crates/nekodrop-huaweishare
 https://github.com/TakeruF/androp
 
-Changes include a cdylib API for in-process use, a session event queue,
-desktop-managed configuration, adapter selection and recovery, discovery
-state, and tests. The Windows desktop loads hshare_lan.dll in its own process
-when Same WLAN is enabled.
+Changes include in-process session management, event queues, adapter selection,
+network recovery, discovery state and tests. As of 0.2.0 the Rust desktop links
+the LAN crate directly. It is activated when the user selects Same WLAN.
 
 Build from the source archive
 
-Build with Windows x64, Rust MSVC 1.98.1, Windows SDK, Go 1.27.5, Node
+Build with Windows x64, Rust MSVC 1.98.1, Windows SDK, Node
 24 and pnpm 11.25.0. In a developer shell, fetch the locked Rust dependencies
-with cargo fetch --locked in native/lan when needed. Run scripts/build-desktop.ps1
+with cargo fetch --locked --manifest-path native/Cargo.toml --target x86_64-pc-windows-msvc when needed. Run scripts/build-desktop.ps1
 from the source root. See README.md or README.zh-CN.md for prerequisites, including NSIS.

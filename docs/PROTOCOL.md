@@ -6,7 +6,7 @@ This document describes the wire protocols implemented by `honshare` for interop
 
 ## 1. End-to-End Transfer Architecture
 
-The following sequence shows a BLE-negotiated transfer with the PC as group owner. The Go sender can skip link setup when it uniquely matches a local peer by identifier and both DTCP and DFile ports are present. A failed TCP dial permits fallback to BLE. Once the session starts, rejection or failure does not trigger a second request.
+The following sequence shows a BLE-negotiated transfer with the PC as group owner. The Rust sender can skip link setup when it uniquely matches a local peer by identifier and both DTCP and DFile ports are present. A failed TCP dial permits fallback to BLE. Once the session starts, rejection or failure does not trigger a second request.
 
 The desktop **Same WLAN** mode uses [a separate Rust implementation](../native/lan) adapted from NekoDrop. It is distinct from both this local route and the PC-to-PC protocol in section 8.
 

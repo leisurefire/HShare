@@ -1,0 +1,177 @@
+use hshare_common::File;
+use std::{
+    collections::HashSet,
+    fs,
+    io::{self, BufWriter},
+    os::windows::fs::{MetadataExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+};
+use tempfile::TempDir;
+use walkdir::WalkDir;
+use zip::{write::SimpleFileOptions, ZipWriter};
+
+#[derive(Clone, Debug)]
+pub struct Selection {
+    pub file: File,
+    pub directory: bool,
+    pub id: u64,
+}
+pub fn inspect(path: &Path, id: u64) -> io::Result<Selection> {
+    let path = std::path::absolute(path)?;
+    let m = fs::symlink_metadata(&path)?;
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| io::Error::other("Select a specific folder"))?
+        .to_owned();
+    if m.file_attributes() & 0x400 != 0 || !(m.is_file() || m.is_dir()) || name.contains(':') {
+        return Err(io::Error::other(format!(
+            "Links and special files are unsupported: {}",
+            path.display()
+        )));
+    }
+    Ok(Selection {
+        file: File {
+            name,
+            path,
+            size: if m.is_dir() { 0 } else { m.len() },
+        },
+        directory: m.is_dir(),
+        id,
+    })
+}
+
+pub struct Prepared {
+    pub files: Vec<File>,
+    _staging: Option<TempDir>,
+}
+impl Prepared {
+    pub fn new(items: &[Selection]) -> io::Result<Self> {
+        if items.is_empty() {
+            return Err(io::Error::other("Add files or folders first."));
+        }
+        let mut used: HashSet<_> = items
+            .iter()
+            .filter(|i| !i.directory)
+            .map(|i| i.file.name.to_lowercase())
+            .collect();
+        let stage = items
+            .iter()
+            .any(|i| i.directory)
+            .then(|| tempfile::Builder::new().prefix("hshare-zip-").tempdir())
+            .transpose()?;
+        let mut files = Vec::with_capacity(items.len());
+        for item in items {
+            let current = inspect(&item.file.path, item.id)?;
+            if current.directory != item.directory {
+                return Err(io::Error::other("The item type changed. Select it again."));
+            }
+            if !current.directory {
+                files.push(current.file);
+                continue;
+            }
+            let folder = &current.file;
+            let mut name = format!("{}.zip", folder.name);
+            let mut i = 0;
+            while !used.insert(name.to_lowercase()) {
+                i += 1;
+                name = format!("{} ({i}).zip", folder.name)
+            }
+            let target = stage.as_ref().unwrap().path().join(name);
+            pack(&folder.path, &target)?;
+            files.push(inspect(&target, 0)?.file)
+        }
+        Ok(Self {
+            files,
+            _staging: stage,
+        })
+    }
+    pub fn text(text: &str) -> io::Result<Self> {
+        let tmp = tempfile::Builder::new().prefix("hshare-text-").tempdir()?;
+        let path = tmp.path().join("1.txt");
+        fs::write(&path, text)?;
+        Ok(Self {
+            files: vec![inspect(&path, 0)?.file],
+            _staging: Some(tmp),
+        })
+    }
+}
+
+fn pack(root: &Path, dest: &Path) -> io::Result<()> {
+    use std::io::Write;
+    let mut zip = ZipWriter::new(BufWriter::new(fs::File::create_new(dest)?));
+    let stage = dest.parent().unwrap().canonicalize()?;
+    let mut walk = WalkDir::new(root)
+        .follow_root_links(false)
+        .sort_by_file_name()
+        .into_iter();
+    while let Some(entry) = walk.next() {
+        let entry = entry?;
+        let path = entry.path();
+        let item = inspect(path, 0)?;
+        if item.directory && path.canonicalize()? == stage {
+            walk.skip_current_dir();
+            continue;
+        }
+        let rel = path
+            .strip_prefix(root.parent().unwrap())
+            .unwrap()
+            .to_str()
+            .ok_or_else(|| io::Error::other("Invalid ZIP path"))?
+            .replace('\\', "/");
+        if item.directory {
+            zip.add_directory(rel, SimpleFileOptions::default())?;
+            continue;
+        }
+        // Open the entry itself. Never follow a junction or symbolic link inserted during traversal.
+        let mut input = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(0x00200000)
+            .open(path)?;
+        let meta = input.metadata()?;
+        if meta.file_attributes() & 0x400 != 0 || !meta.is_file() {
+            return Err(io::Error::other("File replaced"));
+        }
+        let opts = SimpleFileOptions::default()
+            .large_file(meta.len() >= u32::MAX as u64)
+            .compression_method(zip::CompressionMethod::Deflated);
+        zip.start_file(rel, opts)?;
+        if io::copy(&mut input, &mut zip)? != meta.len() {
+            return Err(io::Error::other("File size changed"));
+        }
+    }
+    zip.finish()?.flush()
+}
+
+pub fn select(paths: &[PathBuf]) -> io::Result<Vec<Selection>> {
+    paths
+        .iter()
+        .enumerate()
+        .map(|(i, p)| inspect(p, i as u64))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn directory_keeps_empty_and_resolves_collisions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("照片");
+        fs::create_dir_all(folder.join("空目录")).unwrap();
+        fs::write(folder.join("hello.txt"), "hello").unwrap();
+        let original = tmp.path().join("照片.zip");
+        fs::write(&original, b"old").unwrap();
+        let paths = select(&[folder, original.clone()]).unwrap();
+        let ready = Prepared::new(&paths).unwrap();
+        assert_eq!(ready.files[0].name, "照片 (1).zip");
+        let path = ready.files[0].path.clone();
+        let archive = zip::ZipArchive::new(fs::File::open(&path).unwrap()).unwrap();
+        assert!(archive.file_names().any(|n| n == "照片/空目录/"));
+        assert!(archive.file_names().any(|n| n == "照片/hello.txt"));
+        drop(archive);
+        drop(ready);
+        assert!(!path.exists());
+        assert_eq!(fs::read(original).unwrap(), b"old")
+    }
+}

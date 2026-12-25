@@ -1,0 +1,17 @@
+[package]
+name = "hshare-transfer"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+publish = false
+
+[dependencies]
+hshare-common = { path = "../common" }
+anyhow = "1"
+aes = "0.8"
+cfb-mode = "0.8.2"
+ring = "0.17"
+serde_json = "1"
+tempfile = "3"
+socket2 = "0.6"
+byteorder = "1"

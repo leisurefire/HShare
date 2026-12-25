@@ -105,12 +105,24 @@ Section "HShare"
   SetShellVarContext current
   Call CheckDirectory
   !insertmacro RequireWritableFile "HShare.exe"
-  !insertmacro RequireWritableFile "honshare-winrt.exe"
-  !insertmacro RequireWritableFile "hshare_lan.dll"
+  ; Older installers did not record hashes. Preserve their two helpers on
+  ; upgrade without loading them or removing any unrelated files.
+  ReadRegStr $0 HKCU "${UNINSTALL_KEY}" "DisplayVersion"
+  StrCpy $0 $0 4
+  ${If} $0 == "0.1."
+    !insertmacro RequireWritableFile "honshare-winrt.exe"
+    !insertmacro RequireWritableFile "hshare_lan.dll"
+    ${If} ${FileExists} "$INSTDIR\honshare-winrt.exe"
+    ${AndIfNot} ${FileExists} "$INSTDIR\honshare-winrt.exe.previous"
+      Rename "$INSTDIR\honshare-winrt.exe" "$INSTDIR\honshare-winrt.exe.previous"
+    ${EndIf}
+    ${If} ${FileExists} "$INSTDIR\hshare_lan.dll"
+    ${AndIfNot} ${FileExists} "$INSTDIR\hshare_lan.dll.previous"
+      Rename "$INSTDIR\hshare_lan.dll" "$INSTDIR\hshare_lan.dll.previous"
+    ${EndIf}
+  ${EndIf}
   SetOutPath "$INSTDIR"
   File "${PAYLOAD}\HShare.exe"
-  File "${PAYLOAD}\honshare-winrt.exe"
-  File "${PAYLOAD}\hshare_lan.dll"
   File "${PAYLOAD}\icon.ico"
   File "${PAYLOAD}\HShare-source.zip"
   File "${PAYLOAD}\GPL-3.0.txt"
@@ -136,11 +148,7 @@ Section "Uninstall"
     Abort
   ${EndIf}
   !insertmacro RequireWritableFile "HShare.exe"
-  !insertmacro RequireWritableFile "honshare-winrt.exe"
-  !insertmacro RequireWritableFile "hshare_lan.dll"
   Delete "$INSTDIR\HShare.exe"
-  Delete "$INSTDIR\honshare-winrt.exe"
-  Delete "$INSTDIR\hshare_lan.dll"
   Delete "$INSTDIR\icon.ico"
   Delete "$INSTDIR\HShare-source.zip"
   Delete "$INSTDIR\GPL-3.0.txt"

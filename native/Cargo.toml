@@ -1,0 +1,8 @@
+[workspace]
+members = ["app", "common", "lan", "radio", "session", "transfer"]
+resolver = "2"
+
+[profile.release]
+lto = "thin"
+strip = "symbols"
+codegen-units = 1

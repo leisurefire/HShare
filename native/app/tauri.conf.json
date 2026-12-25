@@ -1,0 +1,11 @@
+{
+  "productName":"HShare",
+  "identifier":"org.hshare.desktop",
+  "build":{"frontendDist":"../../desktop/frontend/dist"},
+  "app":{
+    "windows":[],
+    "withGlobalTauri":true,
+    "security":{"csp":"default-src 'self'; img-src 'self' data: asset: http://asset.localhost; connect-src ipc: http://ipc.localhost; style-src 'self' 'unsafe-inline'"}
+  },
+  "bundle":{"active":false,"icon":["../../desktop/icon.ico","../../desktop/icon.png"]}
+}

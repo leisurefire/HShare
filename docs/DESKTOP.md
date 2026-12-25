@@ -1,6 +1,6 @@
-# HShare 0.1.15 桌面版
+# HShare 0.2.0 桌面版
 
-Windows x64 便携版需将 HShare.exe、hshare_lan.dll 与 honshare-winrt.exe 保持在一起，使用系统 WebView2。双击 HShare-0.1.15-windows-amd64-setup.exe 安装到当前用户。默认目录为 %LOCALAPPDATA%\Programs\HShare，首次安装可浏览选择空目录。升级沿用已登记的目录。若要更换位置，请先从 Windows 设置卸载旧版。切换版本前从托盘退出旧版。关闭主窗口会保留后台接收。
+Windows x64 便携版解压后运行 HShare.exe，使用系统 WebView2。双击 HShare-0.2.0-windows-amd64-setup.exe 安装到当前用户。默认目录为 %LOCALAPPDATA%\Programs\HShare，首次安装可浏览选择空目录。升级沿用已登记的目录。若要更换位置，请先从 Windows 设置卸载旧版。切换版本前从托盘退出旧版。关闭主窗口会保留后台接收。
 
 | 分享方式 | 适合的场景 | 连接方式 |
 | --- | --- | --- |
@@ -41,7 +41,7 @@ Windows 端使用设备名称，不附加系统名。为保持手机可发现性
 
 验证建议使用一个小文件。先电脑发给手机，确认手机确实保存，再从手机的文件管理器把原文件发回，电脑点接收。单文件任务完成后会计算本机文件的 SHA-256。当前会话内，发送与接收任务的完整哈希相同会显示「收发文件 SHA-256 一致」。该提示仅核对本机两份内容，不证明远端身份。请保持源文件和收到的文件不变，避免应用转码。若没有哈希提示，请勿判为已校验。
 
-此功能在主进程内加载由 native/lan 构建的 hshare_lan.dll，来源和许可证见 HuaweiShare-NOTICE.txt。打开时暂停蓝牙分享和原有 CoAP 发现，切回 WLAN 直连或退出时关闭组件。下次启动恢复原有直连偏好。组件的本地身份保存在 %LOCALAPPDATA%\HShare\LAN 中，不使用已有 NekoDrop 身份。卸载保留身份和接收文件。
+此功能静态链接 native/lan 同 WLAN 模块，来源和许可证见 HuaweiShare-NOTICE.txt。打开时暂停蓝牙分享和原有 CoAP 发现，切回 WLAN 直连或退出时关闭组件。下次启动恢复原有直连偏好。组件的本地身份保存在 %LOCALAPPDATA%\HShare\LAN 中，不使用已有 NekoDrop 身份。卸载保留身份和接收文件。
 
 ## WLAN 直连（Wi-Fi Direct）
 
