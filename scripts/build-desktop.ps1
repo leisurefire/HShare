@@ -18,7 +18,8 @@ try {
  if ($LASTEXITCODE){throw 'HShare LAN build failed'}
  Copy-Item -LiteralPath 'target\release\hshare_lan.dll' -Destination $OutDir
 }finally{Pop-Location}
-Copy-Item -LiteralPath "$root\docs\GPL-3.0.txt","$root\docs\HuaweiShare-NOTICE.txt" -Destination $OutDir
+Copy-Item -LiteralPath "$root\LICENSE" -Destination "$OutDir\GPL-3.0.txt"
+Copy-Item -LiteralPath "$root\docs\HuaweiShare-NOTICE.txt" -Destination $OutDir
 & "$root\scripts\build.ps1" -OutDir $OutDir -BridgeOnly
 Push-Location "$root\desktop\frontend"
 try {
@@ -41,7 +42,7 @@ try {
 # Package only build inputs, excluding generated output, caches and profiles.
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 Add-Type -AssemblyName System.IO.Compression
-$inputs=@('go.mod','README.md','desktop\go.mod','desktop\go.sum','desktop\icon.png','desktop\icon-source.png','desktop\folder.png','desktop\folder-source.png','desktop\transfer.png','desktop\folder.ico','desktop\icon.ico','native\lan\Cargo.toml','native\lan\Cargo.lock')
+$inputs=@('go.mod','LICENSE','README.md','README.zh-CN.md','desktop\go.mod','desktop\go.sum','desktop\icon.png','desktop\icon-source.png','desktop\folder.png','desktop\folder-source.png','desktop\transfer.png','desktop\folder.ico','desktop\icon.ico','native\lan\Cargo.toml','native\lan\Cargo.lock')
 $inputs+=Get-ChildItem -LiteralPath "$root\cmd","$root\internal","$root\native\lan\src" -Recurse -File |
  Where-Object {$_.Extension -in '.go','.cs','.rs'} | ForEach-Object {$_.FullName.Substring($root.Length+1)}
 $inputs+=Get-ChildItem -LiteralPath "$root\desktop","$root\desktop\frontend","$root\scripts","$root\docs" -File |
